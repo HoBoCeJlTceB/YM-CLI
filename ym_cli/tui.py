@@ -235,6 +235,7 @@ class MusicTUI:
         self._lock = threading.RLock()
         self._running = True
         self._play_seq = 0
+        self._wave_fetching = False
         self._tray = TrayController(
             on_toggle_pause=self.audio.toggle_pause,
             on_next=self._handle_track_end,
@@ -289,12 +290,70 @@ class MusicTUI:
             return self.radio_tracks
         return self.ym_tracks
 
+    def _is_wave_active(self) -> bool:
+        return self.mode == "ym" and self.ym_subtab == "wave" and self.ym.is_authenticated
+
+    def _ensure_wave_buffer(self) -> None:
+        """Keep at least 20 upcoming tracks queued below the currently playing track in My Wave."""
+        with self._lock:
+            if not self._is_wave_active() or self._wave_fetching:
+                return
+            remaining = len(self.ym_tracks) - 1 - max(0, self.playing_index)
+            if remaining >= 20:
+                return
+            self._wave_fetching = True
+
+        def _worker():
+            try:
+                for _ in range(4):
+                    with self._lock:
+                        if not self._is_wave_active():
+                            return
+                        remaining = len(self.ym_tracks) - 1 - max(0, self.playing_index)
+                        if remaining >= 20:
+                            return
+                        seen_ids = {t.track_id for t in self.ym_tracks if t.track_id}
+                        last_id = self.ym_tracks[-1].track_id if self.ym_tracks else None
+
+                    new_tracks = self.ym.get_my_wave_next(seen_ids, queue_track_id=last_id)
+                    if not new_tracks:
+                        return
+
+                    with self._lock:
+                        if not self._is_wave_active():
+                            return
+                        cur_seen = {t.track_id for t in self.ym_tracks if t.track_id}
+                        added = [t for t in new_tracks if t.track_id and t.track_id not in cur_seen]
+                        if not added:
+                            return
+                        self.ym_tracks.extend(added)
+            finally:
+                with self._lock:
+                    self._wave_fetching = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _handle_track_end(self) -> None:
         with self._lock:
             tracks = self._active_list()
             if not tracks:
                 return
-            nxt = (self.playing_index + 1) % len(tracks)
+            old_idx = self.playing_index
+            prev_track = self.current_track
+            is_wave = self._is_wave_active()
+            if is_wave:
+                nxt = old_idx + 1 if old_idx + 1 < len(tracks) else 0
+            else:
+                nxt = (old_idx + 1) % len(tracks)
+            if self.cursor == old_idx or is_wave:
+                self.cursor = nxt
+        if is_wave and prev_track:
+            played = prev_track.duration_sec or self.audio.position
+            threading.Thread(
+                target=self.ym.send_wave_feedback,
+                args=("finish", prev_track, played),
+                daemon=True,
+            ).start()
         self._play_track_at(nxt, tracks)
 
     def _play_track_at(self, idx: int, tracks: list[TrackItem]) -> None:
@@ -310,6 +369,15 @@ class MusicTUI:
             self.loading = True
             self.status_msg = f"Загрузка: {track.artist} — {track.title}"
             self.cover_img = make_fallback_cover(f"{track.artist}-{track.title}")
+            is_wave = self._is_wave_active()
+
+        if is_wave:
+            threading.Thread(
+                target=self.ym.send_wave_feedback,
+                args=("start", track),
+                daemon=True,
+            ).start()
+            self._ensure_wave_buffer()
 
         threading.Thread(target=self._load_and_play_worker, args=(seq, track), daemon=True).start()
 
@@ -384,7 +452,9 @@ class MusicTUI:
                     return
                 self.status_msg = f"Ошибка входа: {self.ym.last_error[:35]}"
             else:
-                self.status_msg = "Вход отменён (или нажми [A] ещё раз)"
+                self.input_mode = "token"
+                self.input_buffer = ""
+                self.status_msg = "Вставь ссылку/токен вручную (или [T] через браузер)"
         except Exception:
             # Fallback to manual token input if WebView2 unavailable
             self.input_mode = "token"
@@ -407,8 +477,8 @@ class MusicTUI:
                 if not self.ym.is_authenticated:
                     self.status_msg = "Для Моей волны нужен токен! Нажмите [A]"
                     return
-                tracks = self.ym.get_my_wave()
-                msg = f"Моя волна ({len(tracks)} треков)"
+                tracks = self.ym.get_my_wave(target_count=25)
+                msg = f"Моя волна ({len(tracks)} треков, ∞ поток)"
             elif subtab == "likes":
                 if not self.ym.is_authenticated:
                     self.status_msg = "Для 'Мне нравится' нужен токен! Нажмите [A]"
@@ -538,7 +608,17 @@ class MusicTUI:
                 self._play_track_at(self.cursor, tracks)
         elif lk in ("n", "т"):
             if tracks:
-                nxt = (self.playing_index + 1) % len(tracks)
+                if self._is_wave_active() and self.current_track:
+                    played = self.audio.position
+                    prev_tr = self.current_track
+                    threading.Thread(
+                        target=self.ym.send_wave_feedback,
+                        args=("skip", prev_tr, played),
+                        daemon=True,
+                    ).start()
+                    nxt = self.playing_index + 1 if self.playing_index + 1 < len(tracks) else 0
+                else:
+                    nxt = (self.playing_index + 1) % len(tracks)
                 self.cursor = nxt
                 self._play_track_at(nxt, tracks)
         elif lk in ("p", "з"):
@@ -591,6 +671,11 @@ class MusicTUI:
         elif lk in ("a", "ф"):
             self.status_msg = "Открываю окно входа Яндекс..."
             threading.Thread(target=self._auto_oauth_worker, daemon=True).start()
+        elif lk in ("t", "е"):
+            self.input_mode = "token"
+            self.input_buffer = ""
+            self.status_msg = "Открыл браузер — скопируй ссылку после входа и вставь сюда"
+            webbrowser.open(OAUTH_URL)
         elif key == "/" or lk == ".":
             self.input_mode = "search"
             self.input_buffer = ""
@@ -684,7 +769,7 @@ class MusicTUI:
         else:
             hint = (
                 f" \x1b[38;2;140;145;160m[↑↓] Выбор [Enter] Играть [Space] Пауза [←→] -/+5с [+/-] Громк. "
-                f"[/] Поиск [A] Токен [F] ♥ [Q] Выход\x1b[0m | \x1b[38;2;180;220;255m{_trunc(self.status_msg, 30)}\x1b[0m"
+                f"[/] Поиск [A/T] Токен [F] ♥ [Q] Выход\x1b[0m | \x1b[38;2;180;220;255m{_trunc(self.status_msg, 30)}\x1b[0m"
             )
         out.append(_pad_ansi(hint, cols))
 

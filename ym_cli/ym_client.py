@@ -211,7 +211,7 @@ class YandexMusicService:
             self.last_error = str(exc)
             return []
 
-    def get_my_wave(self) -> list[TrackItem]:
+    def get_my_wave(self, target_count: int = 25) -> list[TrackItem]:
         if not self.client or not self.is_authenticated:
             return []
         try:
@@ -219,10 +219,101 @@ class YandexMusicService:
             if not station or not station.sequence:
                 return []
             self._wave_batch_id = station.batch_id
-            return [self._to_track_item(item.track) for item in station.sequence if item.track]
+            try:
+                self.client.rotor_station_feedback_radio_started(
+                    "user:onyourwave",
+                    from_="onyourwave",
+                    batch_id=self._wave_batch_id,
+                )
+            except Exception:
+                pass
+
+            tracks: list[TrackItem] = []
+            seen: set[str] = set()
+            for item in station.sequence:
+                if item.track:
+                    ti = self._to_track_item(item.track)
+                    if ti.track_id and ti.track_id not in seen:
+                        seen.add(ti.track_id)
+                        tracks.append(ti)
+
+            # Fetch additional batches so the wave starts with ~25 tracks
+            for _ in range(7):
+                if len(tracks) >= target_count or not tracks:
+                    break
+                more = self.get_my_wave_next(seen, queue_track_id=tracks[-1].track_id)
+                if not more:
+                    break
+                for ti in more:
+                    if ti.track_id and ti.track_id not in seen:
+                        seen.add(ti.track_id)
+                        tracks.append(ti)
+            return tracks
         except Exception as exc:
             self.last_error = str(exc)
             return []
+
+    def get_my_wave_next(
+        self,
+        seen_ids: set[str],
+        queue_track_id: Optional[str] = None,
+    ) -> list[TrackItem]:
+        """Fetch the next batch of My Wave tracks, filtering out already seen IDs."""
+        if not self.client or not self.is_authenticated:
+            return []
+
+        def _fetch(qid: Optional[str]) -> list[TrackItem]:
+            station = self.client.rotor_station_tracks("user:onyourwave", queue=qid)
+            if not station or not station.sequence:
+                return []
+            if station.batch_id:
+                self._wave_batch_id = station.batch_id
+            out: list[TrackItem] = []
+            local_seen = set(seen_ids)
+            for item in station.sequence:
+                if item.track:
+                    ti = self._to_track_item(item.track)
+                    if ti.track_id and ti.track_id not in local_seen:
+                        local_seen.add(ti.track_id)
+                        out.append(ti)
+            return out
+
+        try:
+            res = _fetch(queue_track_id)
+            if not res and queue_track_id:
+                res = _fetch(None)
+            return res
+        except Exception as exc:
+            self.last_error = str(exc)
+            return []
+
+    def send_wave_feedback(self, kind: str, track: TrackItem, played_sec: float = 0.0) -> None:
+        """Send rotor feedback (start / finish / skip) so Yandex Music updates wave recommendations."""
+        if not self.client or not self.is_authenticated or not track.track_id:
+            return
+        try:
+            if kind == "start":
+                self.client.rotor_station_feedback_track_started(
+                    "user:onyourwave",
+                    track.track_id,
+                    batch_id=self._wave_batch_id,
+                )
+            elif kind == "finish":
+                self.client.rotor_station_feedback_track_finished(
+                    "user:onyourwave",
+                    track.track_id,
+                    total_played_seconds=max(0.0, played_sec),
+                    batch_id=self._wave_batch_id,
+                )
+            elif kind == "skip":
+                self.client.rotor_station_feedback_skip(
+                    "user:onyourwave",
+                    track.track_id,
+                    total_played_seconds=max(0.0, played_sec),
+                    batch_id=self._wave_batch_id,
+                )
+        except Exception:
+            pass
 
     def get_user_playlists_tracks(self) -> list[tuple[str, list[TrackItem]]]:
         """Return list of (playlist_title, tracks) for user's playlists."""
