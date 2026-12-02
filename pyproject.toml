@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ym-cli"
+version = "0.2.0"
+description = "Lightweight console music player for Yandex Music, local FLAC/WAV/MP3, and ad-free radio with 3D cover art, FFT equalizer, and Zen karaoke mode."
+requires-python = ">=3.10"
+dependencies = [
+    "yandex-music>=3.0.0",
+    "miniaudio>=1.60",
+    "numpy>=1.24.0",
+    "pillow>=10.0.0",
+    "requests>=2.28.0",
+]
+
+[project.scripts]
+ym = "ym_cli.main:main"
+ym-cli = "ym_cli.main:main"
+
+[tool.setuptools.packages.find]
+include = ["ym_cli*"]

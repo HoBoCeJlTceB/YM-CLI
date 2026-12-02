@@ -1,0 +1,911 @@
+"""Flicker-free 30-FPS ANSI TUI for ym-cli."""
+
+from __future__ import annotations
+
+import math
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+from typing import Optional
+
+from wcwidth import wcwidth
+
+from .audio import AudioEngine
+from .cover import load_cover_image, make_fallback_cover, render_cover
+from .local import scan_local_folder
+from .models import LyricLine, TrackItem
+from .radio import get_radio_tracks
+from .tray import TrayController, set_console_icon
+from .ym_client import OAUTH_URL, YandexMusicService, extract_token, save_token
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# Equalizer block characters (8 levels)
+_EQ_BLOCKS = " ▁▂▃▄▅▆▇█"
+
+
+def _char_width(ch: str) -> int:
+    w = wcwidth(ch)
+    return w if w >= 0 else 0
+
+
+def _visible_len(s: str) -> int:
+    plain = _ANSI_RE.sub("", s)
+    return sum(_char_width(ch) for ch in plain)
+
+
+def _trunc(s: str, width: int) -> str:
+    if width <= 0:
+        return ""
+    total = 0
+    out: list[str] = []
+    for ch in s:
+        cw = _char_width(ch)
+        if total + cw > width:
+            if width >= 1 and out:
+                # Replace last char(s) with ellipsis if room
+                while out and total + 1 > width:
+                    rem = out.pop()
+                    total -= _char_width(rem)
+                if total + 1 <= width:
+                    out.append("…")
+            break
+        out.append(ch)
+        total += cw
+    return "".join(out)
+
+
+def _pad_ansi(s: str, width: int) -> str:
+    """Fit an ANSI-colored string to exact terminal column width `width`."""
+    if width <= 0:
+        return ""
+    out: list[str] = []
+    col = 0
+    i = 0
+    n = len(s)
+    has_ansi = False
+    truncated = False
+
+    while i < n:
+        if s[i] == "\x1b":
+            m = _ANSI_RE.match(s, i)
+            if m:
+                out.append(m.group(0))
+                has_ansi = True
+                i = m.end()
+                continue
+        ch = s[i]
+        cw = _char_width(ch)
+        if col + cw > width:
+            truncated = True
+            break
+        out.append(ch)
+        col += cw
+        i += 1
+
+    if truncated and has_ansi:
+        out.append("\x1b[0m")
+    if col < width:
+        out.append(" " * (width - col))
+    return "".join(out)
+
+
+def _fmt_time(sec: float) -> str:
+    sec = max(0, int(sec))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def _enable_windows_vt() -> None:
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_ulong()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
+class _KeyReader:
+    """Non-blocking cross-platform key reader with Unicode support."""
+
+    def __init__(self) -> None:
+        self._is_win = os.name == "nt"
+        self._old_settings = None
+        if not self._is_win:
+            import termios
+            import tty
+
+            self._fd = sys.stdin.fileno()
+            self._old_settings = termios.tcgetattr(self._fd)
+            tty.setcbreak(self._fd)
+
+    def read_key(self) -> Optional[str]:
+        if self._is_win:
+            import msvcrt
+
+            if not msvcrt.kbhit():
+                return None
+            ch = msvcrt.getwch()
+            if ch in ("\x00", "\xe0"):
+                ch2 = msvcrt.getwch()
+                return {
+                    "H": "UP",
+                    "P": "DOWN",
+                    "K": "LEFT",
+                    "M": "RIGHT",
+                }.get(ch2, "")
+            if ch == "\r":
+                return "ENTER"
+            if ch == "\t":
+                return "TAB"
+            if ch == "\x1b":
+                return "ESC"
+            if ch in ("\x08", "\x7f"):
+                return "BACKSPACE"
+            if ch == "\x03":
+                return "CTRL_C"
+            return ch
+        else:
+            import select
+
+            rlist, _, _ = select.select([sys.stdin], [], [], 0)
+            if not rlist:
+                return None
+            ch = sys.stdin.read(1)
+            if ch == "\x1b":
+                r2, _, _ = select.select([sys.stdin], [], [], 0.01)
+                if r2:
+                    seq = sys.stdin.read(2)
+                    return {"[A": "UP", "[B": "DOWN", "[D": "LEFT", "[C": "RIGHT"}.get(seq, "ESC")
+                return "ESC"
+            if ch in ("\n", "\r"):
+                return "ENTER"
+            if ch == "\t":
+                return "TAB"
+            if ch in ("\x7f", "\x08"):
+                return "BACKSPACE"
+            if ch == "\x03":
+                return "CTRL_C"
+            return ch
+
+    def close(self) -> None:
+        if not self._is_win and self._old_settings is not None:
+            import termios
+
+            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old_settings)
+
+
+class MusicTUI:
+    """Main console application."""
+
+    def __init__(self, start_dir: str, initial_token: Optional[str] = None, initial_query: Optional[str] = None) -> None:
+        self.start_dir = start_dir
+        self.audio = AudioEngine(on_track_end=self._handle_track_end)
+        self.ym = YandexMusicService(token=initial_token)
+
+        # Modes: "local" (1), "ym" (2), "radio" (3)
+        self.local_tracks: list[TrackItem] = scan_local_folder(start_dir)
+        self.radio_tracks: list[TrackItem] = get_radio_tracks()
+        self.ym_tracks: list[TrackItem] = []
+        self.ym_subtab: str = "chart"  # chart | wave | likes | playlists | search
+        self.playlists_cache: list[tuple[str, list[TrackItem]]] = []
+        self.playlist_idx: int = 0
+
+        # If user ran `ym` inside a folder with audio files and no query, start in local mode; else Yandex Music
+        if initial_query:
+            self.mode = "ym"
+        elif self.local_tracks:
+            self.mode = "local"
+        else:
+            self.mode = "ym"
+
+        self.cursor: int = 0
+        self.scroll: int = 0
+        self.playing_index: int = -1
+        self.current_track: Optional[TrackItem] = None
+
+        # Visuals
+        self.zen_mode: bool = False
+        self.cover_mode: str = "hd"  # "hd" | "ascii"
+        self.spin_3d: bool = False
+        self.angle: float = 0.0
+        self.cover_img = make_fallback_cover("ym-cli")
+        self.lyrics: list[LyricLine] = []
+        self.status_msg: str = "Готов к работе"
+        self.loading: bool = False
+
+        # Input overlay ("search" | "token" | None)
+        self.input_mode: Optional[str] = None
+        self.input_buffer: str = ""
+
+        self._lock = threading.RLock()
+        self._running = True
+        self._play_seq = 0
+        self._tray = TrayController(
+            on_toggle_pause=self.audio.toggle_pause,
+            on_next=self._handle_track_end,
+            on_prev=self._tray_prev,
+            on_quit=self._tray_quit,
+        )
+
+        # Load initial YM data in background
+        threading.Thread(target=self._init_ym_data, args=(initial_query,), daemon=True).start()
+
+    def _tray_prev(self) -> None:
+        with self._lock:
+            tracks = self._active_list()
+            if not tracks:
+                return
+            prv = (self.playing_index - 1) % len(tracks)
+            self.cursor = prv
+        self._play_track_at(prv, tracks)
+
+    def _tray_quit(self) -> None:
+        self._running = False
+
+    def _init_ym_data(self, initial_query: Optional[str]) -> None:
+        self.status_msg = "Загрузка Яндекс Музыки..."
+        if initial_query:
+            self.ym_subtab = "search"
+            tracks = self.ym.search_tracks(initial_query)
+            with self._lock:
+                self.ym_tracks = tracks
+                self.cursor = 0
+                self.scroll = 0
+            self.status_msg = f"Поиск: {initial_query} ({len(tracks)})"
+            if tracks:
+                self._play_track_at(0, tracks)
+        else:
+            tracks = self.ym.get_chart()
+            with self._lock:
+                self.ym_tracks = tracks
+            if self.ym.last_error:
+                self.status_msg = f"ЯМ: {self.ym.last_error[:40]}"
+            else:
+                self.status_msg = f"Чарт загружен ({len(tracks)} треков)"
+
+            # Auto-play first local track if started in a music folder
+            if self.mode == "local" and self.local_tracks:
+                self._play_track_at(0, self.local_tracks)
+
+    def _active_list(self) -> list[TrackItem]:
+        if self.mode == "local":
+            return self.local_tracks
+        if self.mode == "radio":
+            return self.radio_tracks
+        return self.ym_tracks
+
+    def _handle_track_end(self) -> None:
+        with self._lock:
+            tracks = self._active_list()
+            if not tracks:
+                return
+            nxt = (self.playing_index + 1) % len(tracks)
+        self._play_track_at(nxt, tracks)
+
+    def _play_track_at(self, idx: int, tracks: list[TrackItem]) -> None:
+        if not (0 <= idx < len(tracks)):
+            return
+        track = tracks[idx]
+        with self._lock:
+            self._play_seq += 1
+            seq = self._play_seq
+            self.playing_index = idx
+            self.current_track = track
+            self.lyrics = []
+            self.loading = True
+            self.status_msg = f"Загрузка: {track.artist} — {track.title}"
+            self.cover_img = make_fallback_cover(f"{track.artist}-{track.title}")
+
+        threading.Thread(target=self._load_and_play_worker, args=(seq, track), daemon=True).start()
+
+    def _load_and_play_worker(self, seq: int, track: TrackItem) -> None:
+        try:
+            # Fetch cover & lyrics in parallel with audio
+            if track.source == "ym":
+                def _fetch_meta():
+                    c_bytes = self.ym.fetch_cover_bytes(track)
+                    lyr = self.ym.fetch_lyrics(track)
+                    with self._lock:
+                        if seq == self._play_seq:
+                            if c_bytes:
+                                self.cover_img = load_cover_image(c_bytes, track.title)
+                            self.lyrics = lyr
+
+                threading.Thread(target=_fetch_meta, daemon=True).start()
+                audio_bytes, q_label = self.ym.download_track_audio(track)
+                with self._lock:
+                    if seq != self._play_seq:
+                        return
+                    track.quality_label = q_label
+                self.audio.play_bytes(audio_bytes, suffix=".mp3")
+            elif track.source == "local" and track.file_path:
+                threading.Thread(
+                    target=lambda: self._fetch_local_lyrics(seq, track),
+                    daemon=True,
+                ).start()
+                self.audio.play_file(track.file_path)
+            elif track.source == "radio" and track.stream_url:
+                self.audio.play_stream_url(track.stream_url)
+
+            with self._lock:
+                if seq == self._play_seq:
+                    self.loading = False
+                    self.status_msg = f"Играет: {track.artist} — {track.title}"
+                    self._tray.update_title(f"ym-cli: {track.artist} — {track.title}")
+        except Exception as exc:
+            with self._lock:
+                if seq == self._play_seq:
+                    self.loading = False
+                    self.status_msg = f"Ошибка: {str(exc)[:45]}"
+
+    def _fetch_local_lyrics(self, seq: int, track: TrackItem) -> None:
+        lyr = self.ym.fetch_lyrics(track)
+        with self._lock:
+            if seq == self._play_seq:
+                self.lyrics = lyr
+
+    def _auto_oauth_worker(self) -> None:
+        """Spawn native WebView2 login window and capture token automatically."""
+        try:
+            if getattr(sys, "frozen", False):
+                cmd = [sys.executable, "--auth-helper"]
+            else:
+                cmd = [sys.executable, "-m", "ym_cli", "--auth-helper"]
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=300,
+            )
+            tok = extract_token(proc.stdout or "")
+            if proc.returncode == 0 and tok:
+                self.status_msg = "Токен получен! Подключаюсь..."
+                ok = self.ym.connect(tok)
+                if ok and self.ym.is_authenticated:
+                    save_token(tok)
+                    self.status_msg = f"Вход выполнен: @{self.ym.username} (полные треки!)"
+                    if self.mode == "ym":
+                        self._switch_ym_subtab(self.ym_subtab if self.ym_subtab != "search" else "chart")
+                    return
+                self.status_msg = f"Ошибка входа: {self.ym.last_error[:35]}"
+            else:
+                self.status_msg = "Вход отменён (или нажми [A] ещё раз)"
+        except Exception:
+            # Fallback to manual token input if WebView2 unavailable
+            self.input_mode = "token"
+            self.input_buffer = ""
+            self.status_msg = "Вставь токен вручную (открыл браузер)"
+            webbrowser.open(OAUTH_URL)
+
+    def _switch_ym_subtab(self, subtab: str) -> None:
+        self.ym_subtab = subtab
+        self.cursor = 0
+        self.scroll = 0
+        self.status_msg = "Загрузка..."
+
+        def _worker():
+            tracks: list[TrackItem] = []
+            if subtab == "chart":
+                tracks = self.ym.get_chart()
+                msg = f"Чарт Яндекс Музыки ({len(tracks)})"
+            elif subtab == "wave":
+                if not self.ym.is_authenticated:
+                    self.status_msg = "Для Моей волны нужен токен! Нажмите [A]"
+                    return
+                tracks = self.ym.get_my_wave()
+                msg = f"Моя волна ({len(tracks)} треков)"
+            elif subtab == "likes":
+                if not self.ym.is_authenticated:
+                    self.status_msg = "Для 'Мне нравится' нужен токен! Нажмите [A]"
+                    return
+                tracks = self.ym.get_liked_tracks()
+                msg = f"Мне нравится ({len(tracks)} треков)"
+            elif subtab == "playlists":
+                if not self.ym.is_authenticated:
+                    self.status_msg = "Для плейлистов нужен токен! Нажмите [A]"
+                    return
+                pls = self.ym.get_user_playlists_tracks()
+                self.playlists_cache = pls
+                if pls:
+                    self.playlist_idx = self.playlist_idx % len(pls)
+                    pl_name, tracks = pls[self.playlist_idx]
+                    msg = f"Плейлист: {pl_name} ({len(tracks)}) — [P] след."
+                else:
+                    msg = "Плейлисты не найдены"
+            else:
+                return
+
+            with self._lock:
+                self.ym_tracks = tracks
+                self.cursor = 0
+                self.scroll = 0
+                self.status_msg = msg
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _handle_key(self, key: str) -> None:
+        if key == "CTRL_C":
+            self._running = False
+            return
+
+        # Handle text input overlay (Search or Token)
+        if self.input_mode is not None:
+            if key == "ESC":
+                self.input_mode = None
+                self.input_buffer = ""
+                return
+            if key == "BACKSPACE":
+                self.input_buffer = self.input_buffer[:-1]
+                return
+            if key == "ENTER":
+                val = self.input_buffer.strip()
+                mode = self.input_mode
+                self.input_mode = None
+                self.input_buffer = ""
+                if mode == "search" and val:
+                    self.mode = "ym"
+                    self.ym_subtab = "search"
+                    self.status_msg = f"Ищу: {val}..."
+
+                    def _do_search():
+                        res = self.ym.search_tracks(val)
+                        with self._lock:
+                            self.ym_tracks = res
+                            self.cursor = 0
+                            self.scroll = 0
+                            self.status_msg = f"Найдено: {len(res)} по запросу '{val}'"
+
+                    threading.Thread(target=_do_search, daemon=True).start()
+                elif mode == "token" and val:
+                    if val.startswith("http") and "access_token=" not in val:
+                        self.status_msg = "В ссылке нет access_token (Яндекс скрыл его при редиректе)"
+                        return
+                    tok = extract_token(val)
+                    self.status_msg = "Проверка токена..."
+
+                    def _do_auth():
+                        ok = self.ym.connect(tok)
+                        if ok and self.ym.is_authenticated:
+                            save_token(tok)
+                            self.status_msg = f"Вход выполнен: @{self.ym.username} (полные треки!)"
+                            if self.mode == "ym":
+                                self._switch_ym_subtab(self.ym_subtab if self.ym_subtab != "search" else "chart")
+                        else:
+                            err = self.ym.last_error or "проверь токен"
+                            self.status_msg = f"Ошибка входа: {err[:35]}"
+
+                    threading.Thread(target=_do_auth, daemon=True).start()
+                return
+            if key == "\x16" and os.name == "nt":
+                try:
+                    clip = subprocess.check_output(
+                        ["powershell", "-NoProfile", "-Command", "Get-Clipboard"],
+                        text=True,
+                        timeout=2,
+                    ).strip()
+                    self.input_buffer += clip
+                except Exception:
+                    pass
+                return
+            if len(key) == 1 and key.isprintable():
+                self.input_buffer += key
+            return
+
+        lk = key.lower()
+        tracks = self._active_list()
+
+        if lk in ("q", "й"):
+            self._running = False
+        elif key == "TAB":
+            self.zen_mode = not self.zen_mode
+        elif lk in ("g", "п"):
+            self.cover_mode = "ascii" if self.cover_mode == "hd" else "hd"
+        elif lk in ("v", "м"):
+            self.spin_3d = not self.spin_3d
+        elif key == " ":
+            self.audio.toggle_pause()
+        elif key == "LEFT":
+            self.audio.seek(-5.0)
+        elif key == "RIGHT":
+            self.audio.seek(5.0)
+        elif key in ("+", "=", "]", "ъ"):
+            self.audio.change_volume(0.05)
+        elif key in ("-", "_", "[", "х"):
+            self.audio.change_volume(-0.05)
+        elif key == "UP" or lk in ("k", "л"):
+            if tracks:
+                self.cursor = (self.cursor - 1) % len(tracks)
+        elif key == "DOWN" or lk in ("j", "о"):
+            if tracks:
+                self.cursor = (self.cursor + 1) % len(tracks)
+        elif key == "ENTER":
+            if tracks:
+                self._play_track_at(self.cursor, tracks)
+        elif lk in ("n", "т"):
+            if tracks:
+                nxt = (self.playing_index + 1) % len(tracks)
+                self.cursor = nxt
+                self._play_track_at(nxt, tracks)
+        elif lk in ("p", "з"):
+            if self.mode == "ym" and self.ym_subtab == "playlists" and self.playlists_cache:
+                self.playlist_idx = (self.playlist_idx + 1) % len(self.playlists_cache)
+                pl_name, pl_tracks = self.playlists_cache[self.playlist_idx]
+                self.ym_tracks = pl_tracks
+                self.cursor = 0
+                self.scroll = 0
+                self.status_msg = f"Плейлист: {pl_name} ({len(pl_tracks)})"
+            elif tracks:
+                prv = (self.playing_index - 1) % len(tracks)
+                self.cursor = prv
+                self._play_track_at(prv, tracks)
+        elif key == "1":
+            self.mode = "local"
+            self.cursor = 0
+            self.scroll = 0
+            self.status_msg = f"Локальная папка: {len(self.local_tracks)} треков"
+        elif key == "2":
+            self.mode = "ym"
+            self.cursor = 0
+            self.scroll = 0
+        elif key == "3":
+            self.mode = "radio"
+            self.cursor = 0
+            self.scroll = 0
+            self.status_msg = "21 радиостанция без рекламы"
+        elif lk in ("c", "с"):
+            self.mode = "ym"
+            self._switch_ym_subtab("chart")
+        elif lk in ("m", "ь"):
+            self.mode = "ym"
+            self._switch_ym_subtab("wave")
+        elif lk in ("l", "д"):
+            self.mode = "ym"
+            self._switch_ym_subtab("likes")
+        elif lk in ("y", "н"):
+            self.mode = "ym"
+            self._switch_ym_subtab("playlists")
+        elif lk in ("f", "а"):
+            if self.current_track and self.current_track.source == "ym":
+                res = self.ym.toggle_like(self.current_track)
+                if res is True:
+                    self.status_msg = f"♥ Добавлено в 'Мне нравится': {self.current_track.title}"
+                elif res is False:
+                    self.status_msg = f"♡ Удалено из 'Мне нравится': {self.current_track.title}"
+                else:
+                    self.status_msg = "Войдите по токену [A], чтобы ставить лайки"
+        elif lk in ("a", "ф"):
+            self.status_msg = "Открываю окно входа Яндекс..."
+            threading.Thread(target=self._auto_oauth_worker, daemon=True).start()
+        elif key == "/" or lk == ".":
+            self.input_mode = "search"
+            self.input_buffer = ""
+
+    def _render_eq_bars(self, width: int, height: int) -> list[str]:
+        bars = self.audio.get_fft_bars(num_bars=max(8, width // 2))
+        lines: list[str] = []
+        for row in range(height, 0, -1):
+            thresh_low = (row - 1) / height
+            thresh_high = row / height
+            parts: list[str] = []
+            for val in bars:
+                if val >= thresh_high:
+                    blk = "█"
+                elif val <= thresh_low:
+                    blk = " "
+                else:
+                    frac = (val - thresh_low) / (thresh_high - thresh_low)
+                    blk = _EQ_BLOCKS[min(8, max(0, int(frac * 8)))]
+                # Color gradient from cyan/green at bottom to magenta/yellow at top
+                if row > height * 0.72:
+                    color = "\x1b[38;2;255;95;155m"
+                elif row > height * 0.4:
+                    color = "\x1b[38;2;120;210;255m"
+                else:
+                    color = "\x1b[38;2;80;255;170m"
+                parts.append(f"{color}{blk} ")
+            lines.append("".join(parts) + "\x1b[0m")
+        return lines
+
+    def _render_frame(self, cols: int, rows: int) -> str:
+        cols = max(60, cols)
+        rows = max(20, rows)
+        out: list[str] = []
+
+        # Header bar (row 1)
+        ym_badge = f"\x1b[38;2;255;210;60m@{self.ym.username}\x1b[0m"
+        t1 = "\x1b[1;48;2;40;90;160;38;2;255;255;255m [1] Локальные \x1b[0m" if self.mode == "local" else "\x1b[38;2;160;170;185m [1] Локальные \x1b[0m"
+        t2 = "\x1b[1;48;2;200;50;70;38;2;255;255;255m [2] Яндекс Музыка \x1b[0m" if self.mode == "ym" else "\x1b[38;2;160;170;185m [2] Яндекс Музыка \x1b[0m"
+        t3 = "\x1b[1;48;2;45;140;110;38;2;255;255;255m [3] Радио 21 \x1b[0m" if self.mode == "radio" else "\x1b[38;2;160;170;185m [3] Радио 21 \x1b[0m"
+        flags = (
+            f"\x1b[38;2;120;200;255m[G] {self.cover_mode.upper()}\x1b[0m "
+            f"\x1b[38;2;180;150;255m[V] 3D:{'ON' if self.spin_3d else 'OFF'}\x1b[0m "
+            f"\x1b[38;2;110;255;170m[Tab] Zen\x1b[0m"
+        )
+        header = f" \x1b[1;38;2;255;204;0mym-cli\x1b[0m | {t1}{t2}{t3}| {ym_badge} | {flags}"
+        out.append(_pad_ansi(header, cols))
+        out.append("\x1b[38;2;60;65;80m" + "─" * cols + "\x1b[0m")
+
+        body_h = rows - 5  # header (2) + footer (3)
+
+        if self.zen_mode:
+            out.extend(self._render_zen_body(cols, body_h))
+        else:
+            out.extend(self._render_normal_body(cols, body_h))
+
+        # Footer (progress bar + controls)
+        out.append("\x1b[38;2;60;65;80m" + "─" * cols + "\x1b[0m")
+
+        pos = self.audio.position
+        dur = self.audio.duration or (self.current_track.duration_sec if self.current_track else 0.0)
+        vol_pct = int(round(self.audio.volume * 100))
+        state_ico = "||" if self.audio.is_paused else ("> " if self.audio.is_playing else "[]")
+        if self.loading:
+            state_ico = "~ "
+
+        if self.audio.is_live:
+            bar_str = "\x1b[38;2;255;90;120m* LIVE STREAM\x1b[0m"
+            time_str = _fmt_time(pos)
+        else:
+            ratio = min(1.0, pos / dur) if dur > 0 else 0.0
+            bar_w = max(12, cols - 44)
+            filled = int(round(ratio * bar_w))
+            bar_str = (
+                "\x1b[38;2;255;204;0m" + "━" * filled +
+                "\x1b[38;2;255;255;255m●" +
+                "\x1b[38;2;70;75;90m" + "─" * max(0, bar_w - filled) + "\x1b[0m"
+            )
+            time_str = f"{_fmt_time(pos)} / {_fmt_time(dur)}"
+
+        prog_line = f" {state_ico} {bar_str}  \x1b[38;2;200;205;215m{time_str}\x1b[0m  | VOL {vol_pct:3d}%"
+        out.append(_pad_ansi(prog_line, cols))
+
+        if self.input_mode == "search":
+            hint = f" \x1b[1;38;2;100;220;255mПоиск в Яндекс Музыке:\x1b[0m {self.input_buffer}_  \x1b[38;2;130;135;150m(Enter — искать, Esc — отмена)\x1b[0m"
+        elif self.input_mode == "token":
+            tail = self.input_buffer[-6:] if self.input_buffer else ""
+            stars = "*" * min(12, max(0, len(self.input_buffer) - len(tail)))
+            n_ch = len(self.input_buffer)
+            hint = f" \x1b[1;38;2;255;204;0mВставь ссылку/токен:\x1b[0m {stars}{tail}_ ({n_ch}) \x1b[38;2;130;135;150m[Enter-войти Esc-отмена]\x1b[0m"
+        else:
+            hint = (
+                f" \x1b[38;2;140;145;160m[↑↓] Выбор [Enter] Играть [Space] Пауза [←→] -/+5с [+/-] Громк. "
+                f"[/] Поиск [A] Токен [F] ♥ [Q] Выход\x1b[0m | \x1b[38;2;180;220;255m{_trunc(self.status_msg, 30)}\x1b[0m"
+            )
+        out.append(_pad_ansi(hint, cols))
+
+        # Position every line explicitly so nothing can wrap or scroll the terminal
+        positioned = [f"\x1b[{r + 1};1H{_pad_ansi(line, cols)}\x1b[0m" for r, line in enumerate(out[:rows])]
+        return "".join(positioned)
+
+    def _render_normal_body(self, cols: int, body_h: int) -> list[str]:
+        left_w = min(44, max(28, cols // 3))
+        right_w = cols - left_w - 3
+
+        cover_h = max(8, min(18, body_h - 8))
+        cover_w = min(left_w - 2, cover_h * 2)
+        cover_lines = render_cover(
+            self.cover_img,
+            width=cover_w,
+            height=cover_h,
+            mode=self.cover_mode,
+            spin_3d=self.spin_3d,
+            angle=self.angle,
+            circular=True,
+        )
+
+        # Track info under cover
+        if self.current_track:
+            heart = "\x1b[38;2;255;80;110m♥\x1b[0m " if self.current_track.liked else ""
+            t_title = f" {heart}\x1b[1;38;2;255;255;255m{_trunc(self.current_track.title, left_w - 4)}\x1b[0m"
+            t_artist = f" \x1b[38;2;170;180;200m{_trunc(self.current_track.artist, left_w - 2)}\x1b[0m"
+            t_qual = f" \x1b[38;2;255;204;0m[{self.current_track.quality_label}]\x1b[0m"
+        else:
+            t_title = " \x1b[38;2;130;135;150mВыберите трек...\x1b[0m"
+            t_artist = ""
+            t_qual = ""
+
+        eq_h = max(3, body_h - cover_h - 4)
+        eq_lines = self._render_eq_bars(left_w - 2, eq_h)
+
+        left_pane: list[str] = []
+        pad_x = " " * max(0, (left_w - cover_w) // 2)
+        for cl in cover_lines:
+            left_pane.append(_pad_ansi(pad_x + cl, left_w))
+        left_pane.append(_pad_ansi(t_title, left_w))
+        left_pane.append(_pad_ansi(t_artist, left_w))
+        left_pane.append(_pad_ansi(t_qual, left_w))
+        left_pane.append(" " * left_w)
+        for el in eq_lines:
+            left_pane.append(_pad_ansi(" " + el, left_w))
+        while len(left_pane) < body_h:
+            left_pane.append(" " * left_w)
+
+        # Right pane: subtabs + track list
+        right_pane: list[str] = []
+        if self.mode == "ym":
+            sub_items = [
+                ("chart", "[C] Чарт"),
+                ("wave", "[M] Моя волна"),
+                ("likes", "[L] Мне нравится"),
+                ("playlists", "[Y] Плейлисты"),
+                ("search", "[/] Поиск"),
+            ]
+            sub_str = " ".join(
+                f"\x1b[1;38;2;255;204;0m{lbl}\x1b[0m" if self.ym_subtab == k else f"\x1b[38;2;130;140;155m{lbl}\x1b[0m"
+                for k, lbl in sub_items
+            )
+            right_pane.append(_pad_ansi(" " + sub_str, right_w))
+            right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+        elif self.mode == "local":
+            right_pane.append(_pad_ansi(f" \x1b[1;38;2;120;210;255mПапка:\x1b[0m {_trunc(self.start_dir, right_w - 10)}", right_w))
+            right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+        else:
+            right_pane.append(_pad_ansi(" \x1b[1;38;2;110;255;170m21 радиостанция без рекламы (MP3 Direct)\x1b[0m", right_w))
+            right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+
+        list_h = body_h - len(right_pane)
+        tracks = self._active_list()
+        if tracks:
+            if self.cursor < self.scroll:
+                self.scroll = self.cursor
+            elif self.cursor >= self.scroll + list_h:
+                self.scroll = self.cursor - list_h + 1
+
+            for row_i in range(list_h):
+                idx = self.scroll + row_i
+                if idx >= len(tracks):
+                    right_pane.append(" " * right_w)
+                    continue
+                tr = tracks[idx]
+                is_cur = idx == self.cursor
+                is_play = idx == self.playing_index and tr == self.current_track
+                prefix = "▶ " if is_play else f"{idx + 1:2d}."
+                dur_s = _fmt_time(tr.duration_sec) if tr.duration_sec > 0 else " LIVE"
+                heart = "♥ " if tr.liked else "  "
+                name_w = max(10, right_w - 16)
+                label = _trunc(f"{tr.artist} — {tr.title}", name_w)
+                if is_cur:
+                    line = f"\x1b[48;2;45;55;75;38;2;255;255;255m {prefix} {heart}{label:<{name_w}} {dur_s:>5} \x1b[0m"
+                elif is_play:
+                    line = f"\x1b[38;2;110;255;170m {prefix} {heart}{label:<{name_w}} {dur_s:>5} \x1b[0m"
+                else:
+                    line = f"\x1b[38;2;200;205;215m {prefix} \x1b[38;2;255;90;120m{heart}\x1b[38;2;200;205;215m{label:<{name_w}} \x1b[38;2;120;130;145m{dur_s:>5}\x1b[0m"
+                right_pane.append(_pad_ansi(line, right_w))
+        else:
+            right_pane.append(_pad_ansi(" \x1b[38;2;140;145;160mСписок пуст. Нажмите [/] для поиска или [2] для Яндекс Музыки.\x1b[0m", right_w))
+            while len(right_pane) < body_h:
+                right_pane.append(" " * right_w)
+
+        combined: list[str] = []
+        for i in range(body_h):
+            combined.append(f"{left_pane[i]} \x1b[38;2;60;65;80m│\x1b[0m {right_pane[i]}")
+        return combined
+
+    def _render_zen_body(self, cols: int, body_h: int) -> list[str]:
+        left_w = min(52, max(32, cols // 2 - 2))
+        right_w = cols - left_w - 3
+
+        cover_h = max(10, min(22, body_h - 6))
+        cover_w = min(left_w - 4, cover_h * 2)
+        cover_lines = render_cover(
+            self.cover_img,
+            width=cover_w,
+            height=cover_h,
+            mode=self.cover_mode,
+            spin_3d=self.spin_3d,
+            angle=self.angle,
+            circular=True,
+        )
+        eq_h = max(3, body_h - cover_h - 2)
+        eq_lines = self._render_eq_bars(left_w - 4, eq_h)
+
+        left_pane: list[str] = []
+        pad_x = " " * max(0, (left_w - cover_w) // 2)
+        for cl in cover_lines:
+            left_pane.append(_pad_ansi(pad_x + cl, left_w))
+        left_pane.append(" " * left_w)
+        for el in eq_lines:
+            left_pane.append(_pad_ansi("  " + el, left_w))
+        while len(left_pane) < body_h:
+            left_pane.append(" " * left_w)
+
+        # Right pane: Karaoke Lyrics
+        right_pane: list[str] = []
+        if self.current_track:
+            right_pane.append(_pad_ansi(f" \x1b[1;38;2;255;204;0m{self.current_track.title}\x1b[0m — \x1b[38;2;180;190;205m{self.current_track.artist}\x1b[0m", right_w))
+        else:
+            right_pane.append(_pad_ansi(" \x1b[38;2;140;145;160mРежим Zen\x1b[0m", right_w))
+        right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+
+        lyr_h = body_h - 2
+        if self.lyrics:
+            pos = self.audio.position
+            active_idx = -1
+            if self.lyrics[0].time_sec >= 0:
+                for i, ln in enumerate(self.lyrics):
+                    if ln.time_sec <= pos + 0.2:
+                        active_idx = i
+                    else:
+                        break
+            start = max(0, active_idx - lyr_h // 2) if active_idx >= 0 else 0
+            for r in range(lyr_h):
+                li = start + r
+                if li >= len(self.lyrics):
+                    right_pane.append(" " * right_w)
+                    continue
+                txt = _trunc(self.lyrics[li].text, right_w - 4)
+                if li == active_idx:
+                    right_pane.append(_pad_ansi(f"  \x1b[1;38;2;110;255;170m▶ {txt}\x1b[0m", right_w))
+                elif li < active_idx:
+                    right_pane.append(_pad_ansi(f"    \x1b[38;2;100;105;120m{txt}\x1b[0m", right_w))
+                else:
+                    right_pane.append(_pad_ansi(f"    \x1b[38;2;195;200;215m{txt}\x1b[0m", right_w))
+        else:
+            mid = lyr_h // 2
+            for r in range(lyr_h):
+                if r == mid:
+                    right_pane.append(_pad_ansi("  \x1b[38;2;130;135;150m♪ Текст песни не найден или инструментал ♪\x1b[0m", right_w))
+                else:
+                    right_pane.append(" " * right_w)
+
+        combined: list[str] = []
+        for i in range(body_h):
+            combined.append(f"{left_pane[i]} \x1b[38;2;60;65;80m│\x1b[0m {right_pane[i]}")
+        return combined
+
+    def run(self) -> None:
+        _enable_windows_vt()
+        set_console_icon()
+        self._tray.start()
+        keys = _KeyReader()
+        sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        sys.stdout.flush()
+        last_t = time.monotonic()
+
+        try:
+            while self._running:
+                now = time.monotonic()
+                dt = now - last_t
+                last_t = now
+
+                # Drain pending keys (large batch so pasted URLs are instant)
+                for _ in range(512):
+                    k = keys.read_key()
+                    if k is None:
+                        break
+                    self._handle_key(k)
+
+                if self.spin_3d and self.audio.is_playing and not self.audio.is_paused:
+                    self.angle = (self.angle + dt * 1.45) % (2.0 * math.pi)
+                elif not self.spin_3d:
+                    self.angle = 0.0
+
+                tsize = os.get_terminal_size()
+                frame = self._render_frame(tsize.columns, tsize.lines)
+                sys.stdout.write(frame)
+                sys.stdout.flush()
+
+                elapsed = time.monotonic() - now
+                sleep_t = max(0.005, (1.0 / 28.0) - elapsed)
+                time.sleep(sleep_t)
+        finally:
+            self._tray.stop()
+            keys.close()
+            self.audio.close()
+            sys.stdout.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
