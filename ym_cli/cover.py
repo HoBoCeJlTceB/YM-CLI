@@ -8,10 +8,14 @@ import math
 from typing import Optional
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageEnhance
 
 
 ASCII_RAMP = " .:-=+*#%@"
+
+# Last-frame cache so static covers don't re-resample 28 times/sec
+_COVER_CACHE_KEY: Optional[tuple] = None
+_COVER_CACHE_LINES: list[str] = []
 
 
 def make_fallback_cover(seed_text: str, size: int = 128) -> Image.Image:
@@ -44,6 +48,18 @@ def load_cover_image(image_bytes: Optional[bytes], seed_text: str = "ym-cli") ->
     return make_fallback_cover(seed_text)
 
 
+def _resample_cover(img: Image.Image, px_w: int, px_h: int, enhance: bool) -> np.ndarray:
+    """High-quality Lanczos downscale with subtle crispness/vibrance boost."""
+    if img.mode != "RGB":
+        img = img.convert("RGB")
+    resized = img.resize((px_w, px_h), Image.Resampling.LANCZOS)
+    if enhance:
+        resized = ImageEnhance.Contrast(resized).enhance(1.06)
+        resized = ImageEnhance.Color(resized).enhance(1.08)
+        resized = ImageEnhance.Sharpness(resized).enhance(1.22)
+    return np.asarray(resized, dtype=np.float32)
+
+
 def render_cover(
     img: Image.Image,
     width: int,
@@ -54,17 +70,23 @@ def render_cover(
     circular: bool = False,
 ) -> list[str]:
     """Render cover image into `height` ANSI lines of visible width `width`."""
+    global _COVER_CACHE_KEY, _COVER_CACHE_LINES
+
     width = max(8, width)
     height = max(4, height)
+
+    quant_angle = round(angle, 3) if spin_3d else 0.0
+    cache_key = (id(img), img.size, width, height, mode, spin_3d, quant_angle, circular)
+    if cache_key == _COVER_CACHE_KEY and _COVER_CACHE_LINES:
+        return _COVER_CACHE_LINES
 
     px_h = height * 2 if mode == "hd" else height
     px_w = width
 
-    resized = img.resize((px_w, px_h), Image.Resampling.BILINEAR)
-    arr = np.asarray(resized, dtype=np.float32)  # (px_h, px_w, 3)
+    arr = _resample_cover(img, px_w, px_h, enhance=(mode == "hd"))
 
-    # Optional circular vinyl mask
-    mask = np.ones((px_h, px_w), dtype=bool)
+    # Anti-aliased alpha mask (1.0 = opaque, 0.0 = transparent)
+    alpha = np.ones((px_h, px_w), dtype=np.float32)
     if circular:
         yy, xx = np.mgrid[0:px_h, 0:px_w].astype(np.float32)
         cx = (px_w - 1) / 2.0
@@ -72,7 +94,8 @@ def render_cover(
         rx = max(1.0, px_w / 2.0)
         ry = max(1.0, px_h / 2.0)
         dist = np.sqrt(((xx - cx) / rx) ** 2 + ((yy - cy) / ry) ** 2)
-        mask = (dist <= 0.98) & (dist >= 0.12)
+        aa = 2.0 / max(2.0, min(px_w, px_h))
+        alpha = np.clip((0.98 - dist) / aa, 0.0, 1.0)
 
     # Optional 3D Y-axis rotation projection
     if spin_3d:
@@ -80,7 +103,7 @@ def render_cover(
         scale_x = abs(cos_a)
         shade = 0.42 + 0.58 * scale_x
         out_arr = np.zeros_like(arr)
-        out_mask = np.zeros_like(mask)
+        out_alpha = np.zeros_like(alpha)
 
         proj_w = max(2, int(round(px_w * scale_x)))
         x_start = (px_w - proj_w) // 2
@@ -89,7 +112,7 @@ def render_cover(
             src_x = src_x[::-1]
 
         out_arr[:, x_start : x_start + proj_w, :] = arr[:, src_x, :] * shade
-        out_mask[:, x_start : x_start + proj_w] = mask[:, src_x]
+        out_alpha[:, x_start : x_start + proj_w] = alpha[:, src_x]
 
         # Highlight edge when nearly perpendicular
         if proj_w <= 6:
@@ -97,8 +120,11 @@ def render_cover(
                 out_arr[:, x_start : x_start + proj_w, :] + 70.0, 0, 255
             )
         arr = out_arr
-        mask = out_mask
+        alpha = out_alpha
 
+    # Softly blend partially-transparent AA edges against dark background, keep < 0.15 transparent
+    mask = alpha >= 0.15
+    arr = arr * alpha[..., None]
     arr_u8 = np.clip(arr, 0, 255).astype(np.uint8)
     lines: list[str] = []
 
@@ -139,4 +165,6 @@ def render_cover(
             parts.append("\x1b[0m")
             lines.append("".join(parts))
 
+    _COVER_CACHE_KEY = cache_key
+    _COVER_CACHE_LINES = lines
     return lines

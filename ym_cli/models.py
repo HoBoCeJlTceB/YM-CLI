@@ -15,10 +15,10 @@ class LyricLine:
 
 @dataclass
 class TrackItem:
-    """Unified track representation for Yandex Music, local files, and radio."""
+    """Unified track representation for Yandex Music and local files."""
     title: str
     artist: str
-    source: str  # "ym" | "local" | "radio"
+    source: str  # "ym" | "local"
     duration_sec: float = 0.0
     track_id: Optional[str] = None
     album: str = ""

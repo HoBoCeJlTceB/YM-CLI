@@ -76,13 +76,24 @@ class _HttpStreamSource(miniaudio.StreamableSource):
 
 
 class AudioEngine:
-    """Thread-safe audio player with seeking, volume, and live FFT spectrum."""
+    """Thread-safe audio player with seeking, crossfade, volume, and live FFT spectrum."""
 
-    def __init__(self, on_track_end: Optional[Callable[[], None]] = None) -> None:
+    def __init__(
+        self,
+        on_track_end: Optional[Callable[[], None]] = None,
+        crossfade_sec: float = 3.0,
+    ) -> None:
         self._on_track_end = on_track_end
+        self._crossfade_sec = max(0.0, float(crossfade_sec))
         self._lock = threading.RLock()
+        self._stream_lock = threading.Lock()
         self._device: Optional[miniaudio.PlaybackDevice] = None
         self._stream_gen = None
+        self._fade_out_gen = None
+        self._fade_out_total = 0
+        self._fade_out_pos = 0
+        self._fade_in_total = 0
+        self._fade_in_pos = 0
         self._http_source: Optional[_HttpStreamSource] = None
         self._current_file: Optional[str] = None
         self._temp_files: list[str] = []
@@ -95,6 +106,7 @@ class AudioEngine:
         self._total_frames = 0
         self._played_frames = 0
         self._end_notified = False
+        self._auto_crossfade_active = False
 
         # FFT state
         self._fft_ring = np.zeros(FFT_SIZE, dtype=np.float32)
@@ -135,6 +147,13 @@ class AudioEngine:
         self.set_volume(self._volume + delta)
         return self._volume
 
+    def _close_gen(self, gen) -> None:
+        if gen is not None:
+            try:
+                gen.close()
+            except Exception:
+                pass
+
     def _stop_device_locked(self) -> None:
         if self._device is not None:
             try:
@@ -142,12 +161,15 @@ class AudioEngine:
             except Exception:
                 pass
             self._device = None
-        if self._stream_gen is not None:
-            try:
-                self._stream_gen.close()
-            except Exception:
-                pass
+        with self._stream_lock:
+            self._close_gen(self._stream_gen)
             self._stream_gen = None
+            self._close_gen(self._fade_out_gen)
+            self._fade_out_gen = None
+            self._fade_out_total = 0
+            self._fade_out_pos = 0
+            self._fade_in_total = 0
+            self._fade_in_pos = 0
         if self._http_source is not None:
             try:
                 self._http_source.close()
@@ -165,42 +187,114 @@ class AudioEngine:
             self._total_frames = 0
             self._fft_ring.fill(0.0)
 
-    def play_file(self, filepath: str, seek_seconds: float = 0.0) -> None:
-        """Play a local FLAC, WAV, or MP3 file starting at seek_seconds."""
+    def play_file(
+        self,
+        filepath: str,
+        seek_seconds: float = 0.0,
+        crossfade: Optional[float] = None,
+    ) -> None:
+        """Play a local FLAC, WAV, or MP3 file starting at seek_seconds with optional crossfade."""
         info = miniaudio.get_file_info(filepath)
         duration = float(info.duration) if info.duration else 0.0
         seek_frame = max(0, int(seek_seconds * SAMPLE_RATE))
         if duration > 0 and seek_seconds >= duration:
             seek_frame = max(0, int((duration - 1.0) * SAMPLE_RATE))
 
-        with self._lock:
-            self._stop_device_locked()
-            self._current_file = filepath
-            self._is_live = False
-            self._duration = duration
-            self._total_frames = int(duration * SAMPLE_RATE)
-            self._played_frames = seek_frame
-            self._end_notified = False
-            self._stream_gen = miniaudio.stream_file(
-                filepath,
-                output_format=miniaudio.SampleFormat.FLOAT32,
-                nchannels=CHANNELS,
-                sample_rate=SAMPLE_RATE,
-                frames_to_read=1024,
-                seek_frame=seek_frame,
-            )
-            next(self._stream_gen)  # prime generator
-            self._start_device_locked()
+        new_gen = miniaudio.stream_file(
+            filepath,
+            output_format=miniaudio.SampleFormat.FLOAT32,
+            nchannels=CHANNELS,
+            sample_rate=SAMPLE_RATE,
+            frames_to_read=1024,
+            seek_frame=seek_frame,
+        )
+        next(new_gen)  # prime generator
 
-    def play_bytes(self, audio_bytes: bytes, suffix: str = ".mp3") -> None:
+        with self._lock:
+            fade_sec = self._crossfade_sec if crossfade is None else max(0.0, float(crossfade))
+            can_crossfade = (
+                fade_sec > 0.01
+                and self._device is not None
+                and self._is_playing
+                and not self._is_paused
+                and not self._is_live
+                and self._stream_gen is not None
+                and (duration <= 0 or duration > fade_sec * 1.5)
+            )
+
+            if self._http_source is not None:
+                try:
+                    self._http_source.close()
+                except Exception:
+                    pass
+                self._http_source = None
+
+            if can_crossfade and self._device is not None:
+                fade_frames = int(fade_sec * SAMPLE_RATE)
+                with self._stream_lock:
+                    self._close_gen(self._fade_out_gen)
+                    self._fade_out_gen = self._stream_gen
+                    self._fade_out_total = fade_frames
+                    self._fade_out_pos = 0
+                    self._stream_gen = new_gen
+                    self._fade_in_total = fade_frames
+                    self._fade_in_pos = 0
+                self._current_file = filepath
+                self._is_live = False
+                self._duration = duration
+                self._total_frames = int(duration * SAMPLE_RATE)
+                self._played_frames = seek_frame
+                self._end_notified = False
+                self._auto_crossfade_active = duration > (self._crossfade_sec * 2.0 + 2.0)
+                self._is_playing = True
+                self._is_paused = False
+            else:
+                if self._device is not None and not self._is_live:
+                    # Reuse open PlaybackDevice to avoid device-reopen click/gap
+                    with self._stream_lock:
+                        self._close_gen(self._fade_out_gen)
+                        self._fade_out_gen = None
+                        self._close_gen(self._stream_gen)
+                        self._stream_gen = new_gen
+                        self._fade_out_total = 0
+                        self._fade_out_pos = 0
+                        self._fade_in_total = 0
+                        self._fade_in_pos = 0
+                    self._current_file = filepath
+                    self._is_live = False
+                    self._duration = duration
+                    self._total_frames = int(duration * SAMPLE_RATE)
+                    self._played_frames = seek_frame
+                    self._end_notified = False
+                    self._auto_crossfade_active = duration > (self._crossfade_sec * 2.0 + 2.0)
+                    self._is_playing = True
+                    self._is_paused = False
+                else:
+                    self._stop_device_locked()
+                    self._current_file = filepath
+                    self._is_live = False
+                    self._duration = duration
+                    self._total_frames = int(duration * SAMPLE_RATE)
+                    self._played_frames = seek_frame
+                    self._end_notified = False
+                    self._auto_crossfade_active = duration > (self._crossfade_sec * 2.0 + 2.0)
+                    self._stream_gen = new_gen
+                    self._start_device_locked()
+
+    def play_bytes(
+        self,
+        audio_bytes: bytes,
+        suffix: str = ".mp3",
+        crossfade: Optional[float] = None,
+    ) -> None:
         """Cache downloaded audio bytes to a temp file and play (enables instant seeking)."""
         fd, tmp_path = tempfile.mkstemp(prefix="ym_cli_", suffix=suffix)
         os.close(fd)
         with open(tmp_path, "wb") as f:
             f.write(audio_bytes)
-        self._cleanup_old_temps(keep_latest=2)
+        self._cleanup_old_temps(keep_latest=3)
         self._temp_files.append(tmp_path)
-        self.play_file(tmp_path, seek_seconds=0.0)
+        self.play_file(tmp_path, seek_seconds=0.0, crossfade=crossfade)
 
     def play_stream_url(self, url: str) -> None:
         """Play a live HTTP audio stream (internet radio)."""
@@ -212,6 +306,7 @@ class AudioEngine:
             self._total_frames = 0
             self._played_frames = 0
             self._end_notified = False
+            self._auto_crossfade_active = False
             self._http_source = _HttpStreamSource(url)
             self._stream_gen = miniaudio.stream_with_callbacks(
                 self._http_source,
@@ -237,38 +332,118 @@ class AudioEngine:
         next(pb_gen)
         self._device.start(pb_gen)
 
+    def _trigger_track_end_once(self) -> None:
+        if not self._end_notified and self._on_track_end is not None:
+            self._end_notified = True
+            threading.Thread(target=self._on_track_end, daemon=True).start()
+
     def _playback_callback(self):
         required_frames = yield b""
         while True:
             if not self._is_playing:
                 required_frames = yield b""
                 continue
-            if self._is_paused or self._stream_gen is None:
+            if self._is_paused:
                 silence = bytes(required_frames * CHANNELS * 4)
                 self._fft_ring *= 0.85
                 required_frames = yield silence
                 continue
 
-            try:
-                chunk = self._stream_gen.send(required_frames)
-            except StopIteration:
-                self._is_playing = False
-                if not self._end_notified and self._on_track_end is not None:
-                    self._end_notified = True
-                    threading.Thread(target=self._on_track_end, daemon=True).start()
-                required_frames = yield bytes(required_frames * CHANNELS * 4)
+            samples = None
+            fade_samples = None
+            stream_ended = False
+
+            with self._stream_lock:
+                if self._stream_gen is None:
+                    silence = bytes(required_frames * CHANNELS * 4)
+                    self._fft_ring *= 0.85
+                    required_frames = yield silence
+                    continue
+
+                try:
+                    chunk = self._stream_gen.send(required_frames)
+                    samples = np.frombuffer(chunk, dtype=np.float32).copy()
+                    n_frames = len(samples) // CHANNELS
+                    if n_frames > 0 and self._fade_in_total > 0 and self._fade_in_pos < self._fade_in_total:
+                        end_pos = min(self._fade_in_total, self._fade_in_pos + n_frames)
+                        seg_len = end_pos - self._fade_in_pos
+                        t = np.linspace(
+                            self._fade_in_pos / self._fade_in_total,
+                            end_pos / self._fade_in_total,
+                            seg_len,
+                            endpoint=False,
+                            dtype=np.float32,
+                        )
+                        gain = np.sin(0.5 * np.pi * t)
+                        stereo = samples[: seg_len * CHANNELS].reshape(-1, CHANNELS)
+                        stereo *= gain[:, None]
+                        self._fade_in_pos = end_pos
+                except StopIteration:
+                    self._close_gen(self._stream_gen)
+                    self._stream_gen = None
+                    stream_ended = True
+                except Exception:
+                    self._close_gen(self._stream_gen)
+                    self._stream_gen = None
+                    self._is_playing = False
+
+                if self._fade_out_gen is not None:
+                    try:
+                        f_chunk = self._fade_out_gen.send(required_frames)
+                        f_arr = np.frombuffer(f_chunk, dtype=np.float32).copy()
+                        f_frames = len(f_arr) // CHANNELS
+                        if f_frames > 0 and self._fade_out_total > 0:
+                            end_pos = min(self._fade_out_total, self._fade_out_pos + f_frames)
+                            seg_len = end_pos - self._fade_out_pos
+                            t = np.linspace(
+                                self._fade_out_pos / self._fade_out_total,
+                                end_pos / self._fade_out_total,
+                                seg_len,
+                                endpoint=False,
+                                dtype=np.float32,
+                            )
+                            gain = np.cos(0.5 * np.pi * t)
+                            f_stereo = f_arr[: seg_len * CHANNELS].reshape(-1, CHANNELS)
+                            f_stereo *= gain[:, None]
+                            fade_samples = f_arr[: seg_len * CHANNELS]
+                            self._fade_out_pos = end_pos
+                            if self._fade_out_pos >= self._fade_out_total:
+                                self._close_gen(self._fade_out_gen)
+                                self._fade_out_gen = None
+                        else:
+                            self._close_gen(self._fade_out_gen)
+                            self._fade_out_gen = None
+                    except StopIteration:
+                        self._close_gen(self._fade_out_gen)
+                        self._fade_out_gen = None
+                    except Exception:
+                        self._close_gen(self._fade_out_gen)
+                        self._fade_out_gen = None
+
+            if stream_ended:
+                if not self._end_notified:
+                    self._is_playing = False
+                    self._trigger_track_end_once()
+                if fade_samples is not None and len(fade_samples) > 0:
+                    out = fade_samples
+                    if len(out) < required_frames * CHANNELS:
+                        out = np.pad(out, (0, required_frames * CHANNELS - len(out)))
+                    if self._volume != 1.0:
+                        out = (out * self._volume).astype(np.float32, copy=False)
+                    required_frames = yield out.tobytes()
+                else:
+                    required_frames = yield bytes(required_frames * CHANNELS * 4)
                 continue
-            except Exception:
-                self._is_playing = False
+
+            if samples is None or len(samples) == 0:
                 required_frames = yield bytes(required_frames * CHANNELS * 4)
                 continue
 
-            samples = np.frombuffer(chunk, dtype=np.float32)
-            if len(samples) == 0:
-                required_frames = yield bytes(required_frames * CHANNELS * 4)
-                continue
+            if fade_samples is not None and len(fade_samples) > 0:
+                mix_len = min(len(samples), len(fade_samples))
+                samples[:mix_len] = np.clip(samples[:mix_len] + fade_samples[:mix_len], -1.0, 1.0)
 
-            # Update FFT ring buffer with mono mix before volume scaling (or lightly scaled)
+            # Update FFT ring buffer with mono mix before volume scaling
             mono = samples.reshape(-1, CHANNELS).mean(axis=1)
             n = len(mono)
             if n >= FFT_SIZE:
@@ -279,11 +454,23 @@ class AudioEngine:
 
             self._played_frames += len(mono)
 
+            # Trigger early crossfade transition before track finishes
+            if (
+                self._auto_crossfade_active
+                and not self._end_notified
+                and not self._is_live
+                and self._crossfade_sec > 0.1
+                and self._duration > 0
+            ):
+                remaining = self._duration - (self._played_frames / SAMPLE_RATE)
+                if remaining <= self._crossfade_sec:
+                    self._trigger_track_end_once()
+
             if self._volume != 1.0:
                 scaled = (samples * self._volume).astype(np.float32, copy=False)
                 out_bytes = scaled.tobytes()
             else:
-                out_bytes = chunk if isinstance(chunk, (bytes, bytearray)) else bytes(chunk)
+                out_bytes = samples.tobytes()
 
             required_frames = yield out_bytes
 
@@ -300,7 +487,7 @@ class AudioEngine:
                 return
             target = max(0.0, min(self._duration - 0.5, self.position + delta_seconds))
             was_paused = self._is_paused
-            self.play_file(self._current_file, seek_seconds=target)
+            self.play_file(self._current_file, seek_seconds=target, crossfade=0.0)
             if was_paused:
                 self._is_paused = True
 

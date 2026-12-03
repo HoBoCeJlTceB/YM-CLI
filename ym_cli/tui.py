@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import random
 import re
 import subprocess
 import sys
@@ -16,9 +17,9 @@ from wcwidth import wcwidth
 
 from .audio import AudioEngine
 from .cover import load_cover_image, make_fallback_cover, render_cover
+from .hotkeys import GlobalHotkeyController
 from .local import scan_local_folder
 from .models import LyricLine, TrackItem
-from .radio import get_radio_tracks
 from .tray import TrayController, set_console_icon
 from .ym_client import OAUTH_URL, YandexMusicService, extract_token, save_token
 
@@ -147,6 +148,9 @@ class _KeyReader:
                     "P": "DOWN",
                     "K": "LEFT",
                     "M": "RIGHT",
+                    "A": "F7",
+                    "B": "F8",
+                    "C": "F9",
                 }.get(ch2, "")
             if ch == "\r":
                 return "ENTER"
@@ -197,9 +201,8 @@ class MusicTUI:
         self.audio = AudioEngine(on_track_end=self._handle_track_end)
         self.ym = YandexMusicService(token=initial_token)
 
-        # Modes: "local" (1), "ym" (2), "radio" (3)
+        # Modes: "local" (1), "ym" (2)
         self.local_tracks: list[TrackItem] = scan_local_folder(start_dir)
-        self.radio_tracks: list[TrackItem] = get_radio_tracks()
         self.ym_tracks: list[TrackItem] = []
         self.ym_subtab: str = "chart"  # chart | wave | likes | playlists | search
         self.playlists_cache: list[tuple[str, list[TrackItem]]] = []
@@ -217,6 +220,10 @@ class MusicTUI:
         self.scroll: int = 0
         self.playing_index: int = -1
         self.current_track: Optional[TrackItem] = None
+        self.shuffle: bool = False
+        self._shuffle_bag: list[int] = []
+        self._queued_next_idx: Optional[int] = None
+        self._play_history: list[int] = []
 
         # Visuals
         self.zen_mode: bool = False
@@ -238,22 +245,49 @@ class MusicTUI:
         self._wave_fetching = False
         self._tray = TrayController(
             on_toggle_pause=self.audio.toggle_pause,
-            on_next=self._handle_track_end,
-            on_prev=self._tray_prev,
+            on_next=self._next_track,
+            on_prev=self._prev_track,
             on_quit=self._tray_quit,
+        )
+        self._hotkeys = GlobalHotkeyController(
+            on_prev=self._prev_track,
+            on_toggle_pause=self.audio.toggle_pause,
+            on_next=self._next_track,
         )
 
         # Load initial YM data in background
         threading.Thread(target=self._init_ym_data, args=(initial_query,), daemon=True).start()
 
-    def _tray_prev(self) -> None:
+    def _next_track(self) -> None:
         with self._lock:
             tracks = self._active_list()
             if not tracks:
                 return
-            prv = (self.playing_index - 1) % len(tracks)
+            if self._is_wave_active() and self.current_track:
+                played = self.audio.position
+                prev_tr = self.current_track
+                threading.Thread(
+                    target=self.ym.send_wave_feedback,
+                    args=("skip", prev_tr, played),
+                    daemon=True,
+                ).start()
+            nxt = self._consume_next_index(tracks, self.playing_index)
+            self.cursor = nxt
+        self._play_track_at(nxt, tracks, crossfade_sec=0.45)
+
+    def _prev_track(self) -> None:
+        with self._lock:
+            tracks = self._active_list()
+            if not tracks:
+                return
+            if self.shuffle and self._play_history:
+                prv = self._play_history.pop()
+                if not (0 <= prv < len(tracks)):
+                    prv = (self.playing_index - 1) % len(tracks)
+            else:
+                prv = (self.playing_index - 1) % len(tracks)
             self.cursor = prv
-        self._play_track_at(prv, tracks)
+        self._play_track_at(prv, tracks, crossfade_sec=0.45, record_history=False)
 
     def _tray_quit(self) -> None:
         self._running = False
@@ -286,8 +320,6 @@ class MusicTUI:
     def _active_list(self) -> list[TrackItem]:
         if self.mode == "local":
             return self.local_tracks
-        if self.mode == "radio":
-            return self.radio_tracks
         return self.ym_tracks
 
     def _is_wave_active(self) -> bool:
@@ -333,6 +365,69 @@ class MusicTUI:
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _reset_shuffle_state(self) -> None:
+        self._shuffle_bag.clear()
+        self._queued_next_idx = None
+        self._play_history.clear()
+
+    def _draw_shuffle_idx(self, tracks: list[TrackItem], current_idx: int) -> int:
+        n = len(tracks)
+        if n <= 1:
+            return 0
+        # Filter out invalid or current index from bag
+        self._shuffle_bag = [i for i in self._shuffle_bag if 0 <= i < n and i != current_idx]
+        if not self._shuffle_bag:
+            self._shuffle_bag = [i for i in range(n) if i != current_idx]
+            random.shuffle(self._shuffle_bag)
+        return self._shuffle_bag.pop()
+
+    def _peek_next_index(self, tracks: list[TrackItem], current_idx: int) -> Optional[int]:
+        if not tracks:
+            return None
+        if self._is_wave_active():
+            return current_idx + 1 if current_idx + 1 < len(tracks) else 0
+        if self.shuffle and len(tracks) > 1:
+            if (
+                self._queued_next_idx is None
+                or not (0 <= self._queued_next_idx < len(tracks))
+                or self._queued_next_idx == current_idx
+            ):
+                self._queued_next_idx = self._draw_shuffle_idx(tracks, current_idx)
+            return self._queued_next_idx
+        return (current_idx + 1) % len(tracks)
+
+    def _consume_next_index(self, tracks: list[TrackItem], current_idx: int) -> int:
+        if self._is_wave_active():
+            return current_idx + 1 if current_idx + 1 < len(tracks) else 0
+        if self.shuffle and len(tracks) > 1:
+            nxt = self._peek_next_index(tracks, current_idx)
+            self._queued_next_idx = None
+            return nxt if nxt is not None else 0
+        return (current_idx + 1) % len(tracks)
+
+    def _prefetch_upcoming(self, seq: int, tracks: list[TrackItem], current_idx: int) -> None:
+        """Prefetch the next 1-2 upcoming tracks in the background for instant transitions."""
+        def _worker():
+            with self._lock:
+                if seq != self._play_seq or not tracks:
+                    return
+                nxt = self._peek_next_index(tracks, current_idx)
+                candidates: list[TrackItem] = []
+                if nxt is not None and 0 <= nxt < len(tracks):
+                    candidates.append(tracks[nxt])
+                if not self.shuffle and len(tracks) > 2:
+                    nxt2 = (nxt + 1) % len(tracks) if nxt is not None else None
+                    if nxt2 is not None and nxt2 != current_idx:
+                        candidates.append(tracks[nxt2])
+
+            for item in candidates:
+                with self._lock:
+                    if seq != self._play_seq:
+                        return
+                self.ym.prefetch_track(item)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _handle_track_end(self) -> None:
         with self._lock:
             tracks = self._active_list()
@@ -341,10 +436,7 @@ class MusicTUI:
             old_idx = self.playing_index
             prev_track = self.current_track
             is_wave = self._is_wave_active()
-            if is_wave:
-                nxt = old_idx + 1 if old_idx + 1 < len(tracks) else 0
-            else:
-                nxt = (old_idx + 1) % len(tracks)
+            nxt = self._consume_next_index(tracks, old_idx)
             if self.cursor == old_idx or is_wave:
                 self.cursor = nxt
         if is_wave and prev_track:
@@ -354,22 +446,39 @@ class MusicTUI:
                 args=("finish", prev_track, played),
                 daemon=True,
             ).start()
-        self._play_track_at(nxt, tracks)
+        self._play_track_at(nxt, tracks, crossfade_sec=None)
 
-    def _play_track_at(self, idx: int, tracks: list[TrackItem]) -> None:
+    def _play_track_at(
+        self,
+        idx: int,
+        tracks: list[TrackItem],
+        crossfade_sec: Optional[float] = 0.45,
+        record_history: bool = True,
+    ) -> None:
         if not (0 <= idx < len(tracks)):
             return
         track = tracks[idx]
         with self._lock:
+            if record_history and 0 <= self.playing_index < len(tracks) and self.playing_index != idx:
+                self._play_history.append(self.playing_index)
+                if len(self._play_history) > 50:
+                    self._play_history.pop(0)
+            self._queued_next_idx = None
             self._play_seq += 1
             seq = self._play_seq
             self.playing_index = idx
             self.current_track = track
             self.lyrics = []
-            self.loading = True
-            self.status_msg = f"Загрузка: {track.artist} — {track.title}"
+            cached = self.ym.is_audio_cached(track)
+            self.loading = not cached
+            self.status_msg = (
+                f"Переключение: {track.artist} — {track.title}"
+                if cached
+                else f"Загрузка: {track.artist} — {track.title}"
+            )
             self.cover_img = make_fallback_cover(f"{track.artist}-{track.title}")
             is_wave = self._is_wave_active()
+            tracks_snapshot = list(tracks)
 
         if is_wave:
             threading.Thread(
@@ -379,9 +488,20 @@ class MusicTUI:
             ).start()
             self._ensure_wave_buffer()
 
-        threading.Thread(target=self._load_and_play_worker, args=(seq, track), daemon=True).start()
+        threading.Thread(
+            target=self._load_and_play_worker,
+            args=(seq, track, crossfade_sec, tracks_snapshot, idx),
+            daemon=True,
+        ).start()
 
-    def _load_and_play_worker(self, seq: int, track: TrackItem) -> None:
+    def _load_and_play_worker(
+        self,
+        seq: int,
+        track: TrackItem,
+        crossfade_sec: Optional[float],
+        tracks_snapshot: list[TrackItem],
+        idx: int,
+    ) -> None:
         try:
             # Fetch cover & lyrics in parallel with audio
             if track.source == "ym":
@@ -400,21 +520,22 @@ class MusicTUI:
                     if seq != self._play_seq:
                         return
                     track.quality_label = q_label
-                self.audio.play_bytes(audio_bytes, suffix=".mp3")
+                self.audio.play_bytes(audio_bytes, suffix=".mp3", crossfade=crossfade_sec)
             elif track.source == "local" and track.file_path:
                 threading.Thread(
                     target=lambda: self._fetch_local_lyrics(seq, track),
                     daemon=True,
                 ).start()
-                self.audio.play_file(track.file_path)
-            elif track.source == "radio" and track.stream_url:
-                self.audio.play_stream_url(track.stream_url)
+                self.audio.play_file(track.file_path, crossfade=crossfade_sec)
 
             with self._lock:
                 if seq == self._play_seq:
                     self.loading = False
                     self.status_msg = f"Играет: {track.artist} — {track.title}"
                     self._tray.update_title(f"ym-cli: {track.artist} — {track.title}")
+
+            # Preload next track(s) while this one plays
+            self._prefetch_upcoming(seq, tracks_snapshot, idx)
         except Exception as exc:
             with self._lock:
                 if seq == self._play_seq:
@@ -504,7 +625,13 @@ class MusicTUI:
                 self.ym_tracks = tracks
                 self.cursor = 0
                 self.scroll = 0
+                self.playing_index = -1
+                self._reset_shuffle_state()
                 self.status_msg = msg
+                seq = self._play_seq
+
+            if tracks:
+                self._prefetch_upcoming(seq, list(tracks), -1)
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -587,7 +714,7 @@ class MusicTUI:
             self.cover_mode = "ascii" if self.cover_mode == "hd" else "hd"
         elif lk in ("v", "м"):
             self.spin_3d = not self.spin_3d
-        elif key == " ":
+        elif key in (" ", "F8"):
             self.audio.toggle_pause()
         elif key == "LEFT":
             self.audio.seek(-5.0)
@@ -606,47 +733,43 @@ class MusicTUI:
         elif key == "ENTER":
             if tracks:
                 self._play_track_at(self.cursor, tracks)
-        elif lk in ("n", "т"):
-            if tracks:
-                if self._is_wave_active() and self.current_track:
-                    played = self.audio.position
-                    prev_tr = self.current_track
-                    threading.Thread(
-                        target=self.ym.send_wave_feedback,
-                        args=("skip", prev_tr, played),
-                        daemon=True,
-                    ).start()
-                    nxt = self.playing_index + 1 if self.playing_index + 1 < len(tracks) else 0
-                else:
-                    nxt = (self.playing_index + 1) % len(tracks)
-                self.cursor = nxt
-                self._play_track_at(nxt, tracks)
-        elif lk in ("p", "з"):
-            if self.mode == "ym" and self.ym_subtab == "playlists" and self.playlists_cache:
+        elif lk in ("n", "т") or key == "F9":
+            self._next_track()
+        elif lk in ("p", "з") or key == "F7":
+            if lk in ("p", "з") and self.mode == "ym" and self.ym_subtab == "playlists" and self.playlists_cache:
                 self.playlist_idx = (self.playlist_idx + 1) % len(self.playlists_cache)
                 pl_name, pl_tracks = self.playlists_cache[self.playlist_idx]
                 self.ym_tracks = pl_tracks
                 self.cursor = 0
                 self.scroll = 0
+                self._reset_shuffle_state()
                 self.status_msg = f"Плейлист: {pl_name} ({len(pl_tracks)})"
-            elif tracks:
-                prv = (self.playing_index - 1) % len(tracks)
-                self.cursor = prv
-                self._play_track_at(prv, tracks)
+            else:
+                self._prev_track()
+        elif lk in ("s", "ы"):
+            with self._lock:
+                self.shuffle = not self.shuffle
+                self._shuffle_bag.clear()
+                self._queued_next_idx = None
+                seq = self._play_seq
+                cur_idx = self.playing_index
+            self.status_msg = "Случайный порядок: ВКЛ (перемешка)" if self.shuffle else "Случайный порядок: ВЫКЛ"
+            if tracks and 0 <= cur_idx < len(tracks):
+                self._prefetch_upcoming(seq, list(tracks), cur_idx)
+        elif lk in ("r", "к"):
+            if self.mode == "ym" and self.ym_subtab == "wave":
+                self._switch_ym_subtab("wave")
         elif key == "1":
             self.mode = "local"
             self.cursor = 0
             self.scroll = 0
+            self._reset_shuffle_state()
             self.status_msg = f"Локальная папка: {len(self.local_tracks)} треков"
         elif key == "2":
             self.mode = "ym"
             self.cursor = 0
             self.scroll = 0
-        elif key == "3":
-            self.mode = "radio"
-            self.cursor = 0
-            self.scroll = 0
-            self.status_msg = "21 радиостанция без рекламы"
+            self._reset_shuffle_state()
         elif lk in ("c", "с"):
             self.mode = "ym"
             self._switch_ym_subtab("chart")
@@ -715,13 +838,14 @@ class MusicTUI:
         ym_badge = f"\x1b[38;2;255;210;60m@{self.ym.username}\x1b[0m"
         t1 = "\x1b[1;48;2;40;90;160;38;2;255;255;255m [1] Локальные \x1b[0m" if self.mode == "local" else "\x1b[38;2;160;170;185m [1] Локальные \x1b[0m"
         t2 = "\x1b[1;48;2;200;50;70;38;2;255;255;255m [2] Яндекс Музыка \x1b[0m" if self.mode == "ym" else "\x1b[38;2;160;170;185m [2] Яндекс Музыка \x1b[0m"
-        t3 = "\x1b[1;48;2;45;140;110;38;2;255;255;255m [3] Радио 21 \x1b[0m" if self.mode == "radio" else "\x1b[38;2;160;170;185m [3] Радио 21 \x1b[0m"
+        shuf_color = "\x1b[1;38;2;255;204;0m" if self.shuffle else "\x1b[38;2;130;140;155m"
         flags = (
             f"\x1b[38;2;120;200;255m[G] {self.cover_mode.upper()}\x1b[0m "
             f"\x1b[38;2;180;150;255m[V] 3D:{'ON' if self.spin_3d else 'OFF'}\x1b[0m "
+            f"{shuf_color}[S] SHUF:{'ON' if self.shuffle else 'OFF'}\x1b[0m "
             f"\x1b[38;2;110;255;170m[Tab] Zen\x1b[0m"
         )
-        header = f" \x1b[1;38;2;255;204;0mym-cli\x1b[0m | {t1}{t2}{t3}| {ym_badge} | {flags}"
+        header = f" \x1b[1;38;2;255;204;0mym-cli\x1b[0m | {t1}{t2}| {ym_badge} | {flags}"
         out.append(_pad_ansi(header, cols))
         out.append("\x1b[38;2;60;65;80m" + "─" * cols + "\x1b[0m")
 
@@ -768,7 +892,7 @@ class MusicTUI:
             hint = f" \x1b[1;38;2;255;204;0mВставь ссылку/токен:\x1b[0m {stars}{tail}_ ({n_ch}) \x1b[38;2;130;135;150m[Enter-войти Esc-отмена]\x1b[0m"
         else:
             hint = (
-                f" \x1b[38;2;140;145;160m[↑↓] Выбор [Enter] Играть [Space] Пауза [←→] -/+5с [+/-] Громк. "
+                f" \x1b[38;2;140;145;160m[↑↓] Выбор [Enter] Играть [F7/F8/F9] Пред/Пауза/След [S] Рандом "
                 f"[/] Поиск [A/T] Токен [F] ♥ [Q] Выход\x1b[0m | \x1b[38;2;180;220;255m{_trunc(self.status_msg, 30)}\x1b[0m"
             )
         out.append(_pad_ansi(hint, cols))
@@ -778,10 +902,10 @@ class MusicTUI:
         return "".join(positioned)
 
     def _render_normal_body(self, cols: int, body_h: int) -> list[str]:
-        left_w = min(44, max(28, cols // 3))
+        left_w = min(48, max(30, cols // 3))
         right_w = cols - left_w - 3
 
-        cover_h = max(8, min(18, body_h - 8))
+        cover_h = max(8, min(20, body_h - 8))
         cover_w = min(left_w - 2, cover_h * 2)
         cover_lines = render_cover(
             self.cover_img,
@@ -836,11 +960,8 @@ class MusicTUI:
             )
             right_pane.append(_pad_ansi(" " + sub_str, right_w))
             right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
-        elif self.mode == "local":
-            right_pane.append(_pad_ansi(f" \x1b[1;38;2;120;210;255mПапка:\x1b[0m {_trunc(self.start_dir, right_w - 10)}", right_w))
-            right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
         else:
-            right_pane.append(_pad_ansi(" \x1b[1;38;2;110;255;170m21 радиостанция без рекламы (MP3 Direct)\x1b[0m", right_w))
+            right_pane.append(_pad_ansi(f" \x1b[1;38;2;120;210;255mПапка:\x1b[0m {_trunc(self.start_dir, right_w - 10)}", right_w))
             right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
 
         list_h = body_h - len(right_pane)
@@ -957,6 +1078,7 @@ class MusicTUI:
         _enable_windows_vt()
         set_console_icon()
         self._tray.start()
+        self._hotkeys.start()
         keys = _KeyReader()
         sys.stdout.write("\x1b[?1049h\x1b[?25l")
         sys.stdout.flush()
@@ -989,6 +1111,7 @@ class MusicTUI:
                 sleep_t = max(0.005, (1.0 / 28.0) - elapsed)
                 time.sleep(sleep_t)
         finally:
+            self._hotkeys.stop()
             self._tray.stop()
             keys.close()
             self.audio.close()

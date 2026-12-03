@@ -13,7 +13,7 @@ from .ym_client import save_token
 def main() -> None:
     parser = argparse.ArgumentParser(
         prog="ym",
-        description="Консольный плеер для Яндекс Музыки, локальных FLAC/WAV/MP3 и радио без рекламы.",
+        description="Консольный плеер для Яндекс Музыки и локальных FLAC/WAV/MP3.",
     )
     parser.add_argument(
         "target",
