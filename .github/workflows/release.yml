@@ -100,14 +100,11 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.tag }}"
           fi
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" artifacts/* --clobber
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --repo "${{ github.repository }}" --clobber
           else
             gh release create "${TAG}" artifacts/* \
+              --repo "${{ github.repository }}" \
               --title "YM-CLI ${TAG}" \
-              --notes "- Панель артиста отображается постоянно во всех режимах
-          - Убрана лишняя динамика и нижние панели — больше места под треки и альбомы
-          - Снизу оставлена только базовая панель плеера (плей/пауза, прогресс, громкость)
-          - Убрана кнопка [I] Автор
-          - Сборки для Windows (x64), Linux (x64) и macOS (arm64)"
+              --notes $'- Панель артиста отображается постоянно во всех режимах\n- Убрана лишняя динамика и нижние панели — больше места под треки и альбомы\n- Снизу оставлена только базовая панель плеера (плей/пауза, прогресс, громкость)\n- Убрана кнопка [I] Автор\n- Сборки для Windows (x64), Linux (x64) и macOS (arm64)'
           fi
