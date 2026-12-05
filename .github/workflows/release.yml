@@ -1,0 +1,113 @@
+name: Build and Release Ports
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.3)'
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: win-x64
+            ext: .exe
+            archive: zip
+          - os: ubuntu-latest
+            target: linux-x64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: macos-arm64
+            ext: ""
+            archive: tar.gz
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e . pyinstaller
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            pip install pystray pywebview
+          fi
+        shell: bash
+
+      - name: Build binary with PyInstaller
+        run: pyinstaller --noconfirm ym.spec
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          mkdir -p release_pkg
+          cp dist/ym${{ matrix.ext }} release_pkg/
+          cp README.md pyproject.toml run_ym.py ym.bat .gitignore release_pkg/
+          cp -r ym_cli release_pkg/
+          find release_pkg -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+
+          OUT_NAME="YM-CLI-${TAG}-${{ matrix.target }}.${{ matrix.archive }}"
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            pwsh -Command "Compress-Archive -Path release_pkg/* -DestinationPath ${OUT_NAME} -Force"
+          else
+            chmod +x release_pkg/ym
+            tar -czf "${OUT_NAME}" -C release_pkg .
+          fi
+          echo "ASSET_NAME=${OUT_NAME}" >> $GITHUB_ENV
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: port-${{ matrix.target }}
+          path: ${{ env.ASSET_NAME }}
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all port artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          fi
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" artifacts/* --clobber
+          else
+            gh release create "${TAG}" artifacts/* \
+              --title "YM-CLI ${TAG}" \
+              --notes "- Панель артиста отображается постоянно во всех режимах
+          - Убрана лишняя динамика и нижние панели — больше места под треки и альбомы
+          - Снизу оставлена только базовая панель плеера (плей/пауза, прогресс, громкость)
+          - Убрана кнопка [I] Автор
+          - Сборки для Windows (x64), Linux (x64) и macOS (arm64)"
+          fi

@@ -121,6 +121,8 @@ class YandexMusicService:
         self._audio_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._cover_cache: OrderedDict[str, bytes] = OrderedDict()
         self._lyrics_cache: OrderedDict[str, list[LyricLine]] = OrderedDict()
+        self._artist_cache: OrderedDict[str, ArtistInfo] = OrderedDict()
+        self._artist_name_cache: dict[str, Optional[str]] = {}
         self._inflight_audio: dict[str, threading.Event] = {}
 
         self.connect(self.token)
@@ -433,11 +435,17 @@ class YandexMusicService:
         query = name.split(",")[0].strip()
         if not query or query == "Неизвестный":
             return None
+        with self._cache_lock:
+            if query in self._artist_name_cache:
+                return self._artist_name_cache[query]
         try:
             res = self.client.search(query, type_="artist")
             if res and res.artists and res.artists.results:
                 aid = getattr(res.artists.results[0], "id", None)
-                return str(aid) if aid is not None else None
+                aid_str = str(aid) if aid is not None else None
+                with self._cache_lock:
+                    self._artist_name_cache[query] = aid_str
+                return aid_str
         except Exception as exc:
             self.last_error = str(exc)
         return None
@@ -446,6 +454,11 @@ class YandexMusicService:
         """Fetch artist brief info, stats, similar artists, and tracks."""
         if not self.client or not artist_id:
             return None
+        with self._cache_lock:
+            cached = self._artist_cache.get(artist_id)
+            if cached is not None:
+                self._artist_cache.move_to_end(artist_id)
+                return cached
         self.last_error = ""
         try:
             info = self.client.artists_brief_info(artist_id)
@@ -521,7 +534,7 @@ class YandexMusicService:
             if not tracks_count:
                 tracks_count = len(tracks)
 
-            return ArtistInfo(
+            result = ArtistInfo(
                 artist_id=str(getattr(art, "id", artist_id)),
                 name=str(name),
                 genres=genres,
@@ -533,6 +546,12 @@ class YandexMusicService:
                 similar_artists=similar,
                 tracks=tracks,
             )
+            with self._cache_lock:
+                self._artist_cache[artist_id] = result
+                self._artist_cache.move_to_end(artist_id)
+                if len(self._artist_cache) > 64:
+                    self._artist_cache.popitem(last=False)
+            return result
         except Exception as exc:
             self.last_error = str(exc)
             return None
