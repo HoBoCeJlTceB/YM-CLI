@@ -14,7 +14,7 @@ import requests
 from yandex_music import Client
 from yandex_music.utils.request import Request
 
-from .models import LyricLine, TrackItem
+from .models import ArtistInfo, LyricLine, TrackItem
 
 
 CONFIG_DIR = Path.home() / ".ym_cli"
@@ -113,6 +113,7 @@ class YandexMusicService:
         self._wave_batch_id: Optional[str] = None
         self._wave_seen_ids: set[str] = set()
         self._wave_last_track_id: Optional[str] = None
+        self._wave_lock = threading.Lock()
 
         self._http = requests.Session()
         self._http.headers.update({"User-Agent": "ym-cli/0.2.0"})
@@ -203,16 +204,26 @@ class YandexMusicService:
             return []
 
     def search_tracks(self, query: str) -> list[TrackItem]:
+        tracks, _ = self.search_with_artist(query)
+        return tracks
+
+    def search_with_artist(self, query: str) -> tuple[list[TrackItem], Optional[str]]:
         if not self.client or not query.strip():
-            return []
+            return [], None
         try:
-            res = self.client.search(query.strip(), type_="track")
-            if not res or not res.tracks or not res.tracks.results:
-                return []
-            return [self._to_track_item(t) for t in res.tracks.results]
+            res = self.client.search(query.strip())
+            tracks: list[TrackItem] = []
+            if res and res.tracks and res.tracks.results:
+                tracks = [self._to_track_item(t) for t in res.tracks.results]
+            top_artist_id: Optional[str] = None
+            if res and res.artists and res.artists.results:
+                aid = getattr(res.artists.results[0], "id", None)
+                if aid is not None:
+                    top_artist_id = str(aid)
+            return tracks, top_artist_id
         except Exception as exc:
             self.last_error = str(exc)
-            return []
+            return [], None
 
     def get_liked_tracks(self) -> list[TrackItem]:
         if not self.client or not self.is_authenticated:
@@ -250,93 +261,95 @@ class YandexMusicService:
                     out.append(self._to_track_item(item.track))
         return out, last_raw_id
 
-    def get_my_wave(self, target_count: int = 25) -> list[TrackItem]:
+    def get_my_wave(self, target_count: int = 5) -> list[TrackItem]:
         if not self.client or not self.is_authenticated:
             return []
-        try:
-            is_refresh = self._wave_last_track_id is not None
-            if is_refresh:
-                try:
-                    self.client.rotor_station_feedback_skip(
-                        "user:onyourwave",
-                        self._wave_last_track_id,
-                        total_played_seconds=0.0,
-                        batch_id=self._wave_batch_id,
-                    )
-                except Exception:
-                    pass
-                station = self.client.rotor_station_tracks(
-                    "user:onyourwave",
-                    queue=self._wave_last_track_id,
-                )
-            else:
-                station = self.client.rotor_station_tracks("user:onyourwave")
-                if station and station.batch_id:
-                    self._wave_batch_id = station.batch_id
-                try:
-                    self.client.rotor_station_feedback_radio_started(
-                        "user:onyourwave",
-                        from_="onyourwave",
-                        batch_id=self._wave_batch_id,
-                    )
-                except Exception:
-                    pass
-
-            tracks, anchor_id = self._extract_wave_batch(station, self._wave_seen_ids)
-
-            # Advance the rotor queue until we have enough genuinely new tracks
-            stale_rounds = 0
-            for _ in range(12):
-                if len(tracks) >= target_count:
-                    break
-                qid = (tracks[-1].track_id if tracks else None) or anchor_id
-                if not qid:
-                    break
-                st_next = self.client.rotor_station_tracks("user:onyourwave", queue=qid)
-                batch, next_anchor = self._extract_wave_batch(st_next, self._wave_seen_ids)
-                if batch:
-                    tracks.extend(batch)
-                    stale_rounds = 0
-                else:
-                    stale_rounds += 1
-                    # Nudge rotor past repeated anchor
+        with self._wave_lock:
+            self.last_error = ""
+            try:
+                is_refresh = self._wave_last_track_id is not None
+                if is_refresh:
                     try:
                         self.client.rotor_station_feedback_skip(
                             "user:onyourwave",
-                            qid,
+                            self._wave_last_track_id,
                             total_played_seconds=0.0,
                             batch_id=self._wave_batch_id,
                         )
                     except Exception:
                         pass
-                    if stale_rounds >= 3:
+                    station = self.client.rotor_station_tracks(
+                        "user:onyourwave",
+                        queue=self._wave_last_track_id,
+                    )
+                else:
+                    station = self.client.rotor_station_tracks("user:onyourwave")
+                    if station and station.batch_id:
+                        self._wave_batch_id = station.batch_id
+                    try:
+                        self.client.rotor_station_feedback_radio_started(
+                            "user:onyourwave",
+                            from_="onyourwave",
+                            batch_id=self._wave_batch_id,
+                        )
+                    except Exception:
+                        pass
+
+                tracks, anchor_id = self._extract_wave_batch(station, self._wave_seen_ids)
+
+                # Advance the rotor queue briefly if initial batch is smaller than target_count
+                stale_rounds = 0
+                for _ in range(4):
+                    if len(tracks) >= target_count:
                         break
-                if next_anchor and next_anchor != anchor_id:
-                    anchor_id = next_anchor
-                elif not batch:
-                    # Try a fresh station pull (still filtered by _wave_seen_ids)
-                    st_fresh = self.client.rotor_station_tracks("user:onyourwave")
-                    fresh_batch, fresh_anchor = self._extract_wave_batch(st_fresh, self._wave_seen_ids)
-                    if fresh_batch:
-                        tracks.extend(fresh_batch)
+                    qid = (tracks[-1].track_id if tracks else None) or anchor_id
+                    if not qid:
+                        break
+                    st_next = self.client.rotor_station_tracks("user:onyourwave", queue=qid)
+                    batch, next_anchor = self._extract_wave_batch(st_next, self._wave_seen_ids)
+                    if batch:
+                        tracks.extend(batch)
                         stale_rounds = 0
-                    if fresh_anchor:
-                        anchor_id = fresh_anchor
+                    else:
+                        stale_rounds += 1
+                        # Nudge rotor past repeated anchor
+                        try:
+                            self.client.rotor_station_feedback_skip(
+                                "user:onyourwave",
+                                qid,
+                                total_played_seconds=0.0,
+                                batch_id=self._wave_batch_id,
+                            )
+                        except Exception:
+                            pass
+                        if stale_rounds >= 2:
+                            break
+                    if next_anchor and next_anchor != anchor_id:
+                        anchor_id = next_anchor
+                    elif not batch:
+                        # Try a fresh station pull (still filtered by _wave_seen_ids)
+                        st_fresh = self.client.rotor_station_tracks("user:onyourwave")
+                        fresh_batch, fresh_anchor = self._extract_wave_batch(st_fresh, self._wave_seen_ids)
+                        if fresh_batch:
+                            tracks.extend(fresh_batch)
+                            stale_rounds = 0
+                        if fresh_anchor:
+                            anchor_id = fresh_anchor
 
-            # Fallback only if rotor completely exhausted all unseen tracks
-            if not tracks and self._wave_seen_ids:
-                self._wave_seen_ids.clear()
-                st_fb = self.client.rotor_station_tracks("user:onyourwave")
-                tracks, anchor_id = self._extract_wave_batch(st_fb, self._wave_seen_ids)
+                # Fallback only if rotor completely exhausted all unseen tracks
+                if not tracks and self._wave_seen_ids:
+                    self._wave_seen_ids.clear()
+                    st_fb = self.client.rotor_station_tracks("user:onyourwave")
+                    tracks, anchor_id = self._extract_wave_batch(st_fb, self._wave_seen_ids)
 
-            if tracks:
-                self._wave_last_track_id = tracks[-1].track_id
-            elif anchor_id:
-                self._wave_last_track_id = anchor_id
-            return tracks
-        except Exception as exc:
-            self.last_error = str(exc)
-            return []
+                if tracks:
+                    self._wave_last_track_id = tracks[-1].track_id
+                elif anchor_id:
+                    self._wave_last_track_id = anchor_id
+                return tracks
+            except Exception as exc:
+                self.last_error = str(exc)
+                return []
 
     def get_my_wave_next(
         self,
@@ -347,28 +360,29 @@ class YandexMusicService:
         if not self.client or not self.is_authenticated:
             return []
 
-        merged_seen = self._wave_seen_ids | seen_ids
+        with self._wave_lock:
+            merged_seen = set(self._wave_seen_ids) | seen_ids
 
-        def _fetch(qid: Optional[str]) -> list[TrackItem]:
-            station = self.client.rotor_station_tracks("user:onyourwave", queue=qid)
-            out, last_raw = self._extract_wave_batch(station, merged_seen)
-            for ti in out:
-                if ti.track_id:
-                    self._wave_seen_ids.add(ti.track_id)
-            if out and out[-1].track_id:
-                self._wave_last_track_id = out[-1].track_id
-            elif last_raw:
-                self._wave_last_track_id = last_raw
-            return out
+            def _fetch(qid: Optional[str]) -> list[TrackItem]:
+                station = self.client.rotor_station_tracks("user:onyourwave", queue=qid)
+                out, last_raw = self._extract_wave_batch(station, merged_seen)
+                for ti in out:
+                    if ti.track_id:
+                        self._wave_seen_ids.add(ti.track_id)
+                if out and out[-1].track_id:
+                    self._wave_last_track_id = out[-1].track_id
+                elif last_raw:
+                    self._wave_last_track_id = last_raw
+                return out
 
-        try:
-            res = _fetch(queue_track_id)
-            if not res and queue_track_id:
-                res = _fetch(None)
-            return res
-        except Exception as exc:
-            self.last_error = str(exc)
-            return []
+            try:
+                res = _fetch(queue_track_id)
+                if not res and queue_track_id:
+                    res = _fetch(None)
+                return res
+            except Exception as exc:
+                self.last_error = str(exc)
+                return []
 
     def send_wave_feedback(self, kind: str, track: TrackItem, played_sec: float = 0.0) -> None:
         """Send rotor feedback (start / finish / skip) so Yandex Music updates wave recommendations."""
@@ -397,6 +411,175 @@ class YandexMusicService:
                 )
         except Exception:
             pass
+
+    def extract_track_artists(self, item: TrackItem) -> list[tuple[str, str]]:
+        """Return list of (artist_id, artist_name) from a TrackItem's raw_track."""
+        raw = getattr(item, "raw_track", None)
+        artists = getattr(raw, "artists", None) if raw else None
+        if not artists:
+            return []
+        out: list[tuple[str, str]] = []
+        for a in artists:
+            aid = getattr(a, "id", None)
+            name = getattr(a, "name", None) or "Неизвестный"
+            if aid is not None:
+                out.append((str(aid), str(name)))
+        return out
+
+    def find_artist_id_by_name(self, name: str) -> Optional[str]:
+        """Fallback artist search by name (e.g. for local files or tracks without artist IDs)."""
+        if not self.client or not name.strip():
+            return None
+        query = name.split(",")[0].strip()
+        if not query or query == "Неизвестный":
+            return None
+        try:
+            res = self.client.search(query, type_="artist")
+            if res and res.artists and res.artists.results:
+                aid = getattr(res.artists.results[0], "id", None)
+                return str(aid) if aid is not None else None
+        except Exception as exc:
+            self.last_error = str(exc)
+        return None
+
+    def get_artist_page(self, artist_id: str) -> Optional[ArtistInfo]:
+        """Fetch artist brief info, stats, similar artists, and tracks."""
+        if not self.client or not artist_id:
+            return None
+        self.last_error = ""
+        try:
+            info = self.client.artists_brief_info(artist_id)
+            if not info or not info.artist:
+                return None
+            art = info.artist
+            name = getattr(art, "name", None) or "Исполнитель"
+            genres = list(getattr(art, "genres", None) or [])
+
+            listeners: Optional[int] = None
+            stats = getattr(info, "stats", None)
+            if stats is not None:
+                listeners = getattr(stats, "last_month_listeners", None)
+
+            counts = getattr(art, "counts", None)
+            tracks_count = int(getattr(counts, "tracks", 0) or 0) if counts else 0
+            albums_count = int(getattr(counts, "direct_albums", 0) or 0) if counts else 0
+
+            cover_url: Optional[str] = None
+            cov = getattr(art, "cover", None)
+            cov_uri = getattr(cov, "uri", None) if cov else None
+            if cov_uri:
+                cover_url = f"https://{cov_uri.replace('%%', '400x400')}"
+
+            albums: list[tuple[str, str, Optional[int], str, Optional[str]]] = []
+            for al in (getattr(info, "albums", None) or [])[:10]:
+                al_id = getattr(al, "id", None)
+                atitle = getattr(al, "title", None)
+                if al_id is not None and atitle:
+                    ayear = getattr(al, "year", None)
+                    atype = str(getattr(al, "type", None) or "album")
+                    al_cov_uri = getattr(al, "cover_uri", None)
+                    al_cov = f"https://{al_cov_uri.replace('%%', '200x200')}" if al_cov_uri else None
+                    albums.append((str(al_id), str(atitle), int(ayear) if ayear else None, atype, al_cov))
+
+            similar: list[tuple[str, str, Optional[str], str]] = []
+            for s in (getattr(info, "similar_artists", None) or [])[:8]:
+                sid = getattr(s, "id", None)
+                sname = getattr(s, "name", None)
+                if sid is not None and sname:
+                    s_cov = getattr(s, "cover", None)
+                    s_uri = getattr(s_cov, "uri", None) if s_cov else None
+                    s_cov_url = f"https://{s_uri.replace('%%', '200x200')}" if s_uri else None
+                    s_genres = list(getattr(s, "genres", None) or [])
+                    s_counts = getattr(s, "counts", None)
+                    s_tr = int(getattr(s_counts, "tracks", 0) or 0) if s_counts else 0
+                    sub_parts = []
+                    if s_genres:
+                        sub_parts.append(str(s_genres[0]))
+                    if s_tr:
+                        sub_parts.append(f"{s_tr} тр.")
+                    similar.append((str(sid), str(sname), s_cov_url, " · ".join(sub_parts)))
+
+            tracks: list[TrackItem] = []
+            seen_ids: set[str] = set()
+            for t in (getattr(info, "popular_tracks", None) or []):
+                ti = self._to_track_item(t)
+                if ti.track_id and ti.track_id not in seen_ids:
+                    seen_ids.add(ti.track_id)
+                    tracks.append(ti)
+
+            try:
+                all_tr = self.client.artists_tracks(artist_id, page=0, page_size=50)
+                if all_tr and all_tr.tracks:
+                    for t in all_tr.tracks:
+                        ti = self._to_track_item(t)
+                        if ti.track_id and ti.track_id not in seen_ids:
+                            seen_ids.add(ti.track_id)
+                            tracks.append(ti)
+            except Exception:
+                pass
+
+            if not tracks_count:
+                tracks_count = len(tracks)
+
+            return ArtistInfo(
+                artist_id=str(getattr(art, "id", artist_id)),
+                name=str(name),
+                genres=genres,
+                monthly_listeners=listeners,
+                tracks_count=tracks_count,
+                albums_count=albums_count,
+                cover_url=cover_url,
+                albums=albums,
+                similar_artists=similar,
+                tracks=tracks,
+            )
+        except Exception as exc:
+            self.last_error = str(exc)
+            return None
+
+    def get_popular_albums(self, limit: int = 12) -> list[tuple[str, str, Optional[int], str, Optional[str]]]:
+        """Fetch popular / new release albums as (album_id, title, year, type, cover_url)."""
+        if not self.client:
+            return []
+        try:
+            nr = self.client.new_releases()
+            ids = list(getattr(nr, "new_releases", None) or [])[:limit]
+            if not ids:
+                return []
+            als = self.client.albums(ids)
+            out: list[tuple[str, str, Optional[int], str, Optional[str]]] = []
+            for al in (als or []):
+                al_id = getattr(al, "id", None)
+                title = getattr(al, "title", None)
+                if al_id is not None and title:
+                    year = getattr(al, "year", None)
+                    atype = str(getattr(al, "type", None) or "album")
+                    cov_uri = getattr(al, "cover_uri", None)
+                    cov_url = f"https://{cov_uri.replace('%%', '200x200')}" if cov_uri else None
+                    out.append((str(al_id), str(title), int(year) if year else None, atype, cov_url))
+            return out
+        except Exception as exc:
+            self.last_error = str(exc)
+            return []
+
+    def get_album_tracks(self, album_id: str) -> tuple[str, list[TrackItem]]:
+        """Fetch album title and its tracks."""
+        if not self.client or not album_id:
+            return "Альбом", []
+        self.last_error = ""
+        try:
+            al = self.client.albums_with_tracks(album_id)
+            if not al:
+                return "Альбом", []
+            title = str(getattr(al, "title", None) or "Альбом")
+            tracks: list[TrackItem] = []
+            for vol in (getattr(al, "volumes", None) or []):
+                for t in vol:
+                    tracks.append(self._to_track_item(t))
+            return title, tracks
+        except Exception as exc:
+            self.last_error = str(exc)
+            return "Альбом", []
 
     def get_user_playlists_tracks(self) -> list[tuple[str, list[TrackItem]]]:
         """Return list of (playlist_title, tracks) for user's playlists."""
@@ -511,17 +694,23 @@ class YandexMusicService:
         if not item.cover_url:
             return None
         tid = item.track_id or item.cover_url
+        return self.fetch_url_bytes(item.cover_url, cache_key=tid)
+
+    def fetch_url_bytes(self, url: Optional[str], cache_key: Optional[str] = None) -> Optional[bytes]:
+        if not url:
+            return None
+        key = cache_key or url
         with self._cache_lock:
-            cached = self._cover_cache.get(tid)
+            cached = self._cover_cache.get(key)
             if cached is not None:
-                self._cover_cache.move_to_end(tid)
+                self._cover_cache.move_to_end(key)
                 return cached
         try:
-            r = self._http.get(item.cover_url, timeout=10)
+            r = self._http.get(url, timeout=10)
             if r.status_code == 200:
                 with self._cache_lock:
-                    self._cover_cache[tid] = r.content
-                    self._cover_cache.move_to_end(tid)
+                    self._cover_cache[key] = r.content
+                    self._cover_cache.move_to_end(key)
                     while len(self._cover_cache) > 24:
                         self._cover_cache.popitem(last=False)
                 return r.content

@@ -19,7 +19,7 @@ from .audio import AudioEngine
 from .cover import load_cover_image, make_fallback_cover, render_cover
 from .hotkeys import GlobalHotkeyController
 from .local import scan_local_folder
-from .models import LyricLine, TrackItem
+from .models import ArtistInfo, LyricLine, TrackItem
 from .tray import TrayController, set_console_icon
 from .ym_client import OAUTH_URL, YandexMusicService, extract_token, save_token
 
@@ -204,7 +204,12 @@ class MusicTUI:
         # Modes: "local" (1), "ym" (2)
         self.local_tracks: list[TrackItem] = scan_local_folder(start_dir)
         self.ym_tracks: list[TrackItem] = []
-        self.ym_subtab: str = "chart"  # chart | wave | likes | playlists | search
+        self.ym_subtab: str = "chart"  # chart | wave | likes | playlists | search | artist
+        self.current_artist_info: Optional[ArtistInfo] = None
+        self._nav_history: list[tuple] = []
+        self.popular_albums: list[tuple[str, str, Optional[int], str]] = []
+        self.album_cursor: int = 0
+        self._focus_area: str = "tracks"  # "tracks" | "albums"
         self.playlists_cache: list[tuple[str, list[TrackItem]]] = []
         self.playlist_idx: int = 0
 
@@ -231,6 +236,8 @@ class MusicTUI:
         self.spin_3d: bool = False
         self.angle: float = 0.0
         self.cover_img = make_fallback_cover("ym-cli")
+        self.artist_avatar_img = make_fallback_cover("artist")
+        self._mini_covers: dict[str, object] = {}
         self.lyrics: list[LyricLine] = []
         self.status_msg: str = "Готов к работе"
         self.loading: bool = False
@@ -242,6 +249,7 @@ class MusicTUI:
         self._lock = threading.RLock()
         self._running = True
         self._play_seq = 0
+        self._subtab_seq = 0
         self._wave_fetching = False
         self._tray = TrayController(
             on_toggle_pause=self.audio.toggle_pause,
@@ -317,6 +325,11 @@ class MusicTUI:
             if self.mode == "local" and self.local_tracks:
                 self._play_track_at(0, self.local_tracks)
 
+        albums = self.ym.get_popular_albums(limit=12)
+        if albums:
+            with self._lock:
+                self.popular_albums = albums
+
     def _active_list(self) -> list[TrackItem]:
         if self.mode == "local":
             return self.local_tracks
@@ -359,6 +372,8 @@ class MusicTUI:
                         if not added:
                             return
                         self.ym_tracks.extend(added)
+                        if self.status_msg.startswith("Моя волна ("):
+                            self.status_msg = f"Моя волна ({len(self.ym_tracks)} треков, ∞ поток)"
             finally:
                 with self._lock:
                     self._wave_fetching = False
@@ -584,56 +599,284 @@ class MusicTUI:
             webbrowser.open(OAUTH_URL)
 
     def _switch_ym_subtab(self, subtab: str) -> None:
-        self.ym_subtab = subtab
-        self.cursor = 0
-        self.scroll = 0
-        self.status_msg = "Загрузка..."
+        with self._lock:
+            self._subtab_seq += 1
+            tab_seq = self._subtab_seq
+            self.ym_subtab = subtab
+            self.cursor = 0
+            self.scroll = 0
+            self.status_msg = "Загрузка..."
 
         def _worker():
-            tracks: list[TrackItem] = []
-            if subtab == "chart":
-                tracks = self.ym.get_chart()
-                msg = f"Чарт Яндекс Музыки ({len(tracks)})"
-            elif subtab == "wave":
-                if not self.ym.is_authenticated:
-                    self.status_msg = "Для Моей волны нужен токен! Нажмите [A]"
-                    return
-                tracks = self.ym.get_my_wave(target_count=25)
-                msg = f"Моя волна ({len(tracks)} треков, ∞ поток)"
-            elif subtab == "likes":
-                if not self.ym.is_authenticated:
-                    self.status_msg = "Для 'Мне нравится' нужен токен! Нажмите [A]"
-                    return
-                tracks = self.ym.get_liked_tracks()
-                msg = f"Мне нравится ({len(tracks)} треков)"
-            elif subtab == "playlists":
-                if not self.ym.is_authenticated:
-                    self.status_msg = "Для плейлистов нужен токен! Нажмите [A]"
-                    return
-                pls = self.ym.get_user_playlists_tracks()
-                self.playlists_cache = pls
-                if pls:
-                    self.playlist_idx = self.playlist_idx % len(pls)
-                    pl_name, tracks = pls[self.playlist_idx]
-                    msg = f"Плейлист: {pl_name} ({len(tracks)}) — [P] след."
+            try:
+                tracks: list[TrackItem] = []
+                if subtab == "chart":
+                    tracks = self.ym.get_chart()
+                    msg = f"Чарт Яндекс Музыки ({len(tracks)})"
+                elif subtab == "wave":
+                    if not self.ym.is_authenticated:
+                        with self._lock:
+                            if tab_seq == self._subtab_seq:
+                                self.status_msg = "Для Моей волны нужен токен! Нажмите [A]"
+                        return
+                    tracks = self.ym.get_my_wave(target_count=5)
+                    if not tracks and self.ym.last_error:
+                        msg = f"Ошибка Моей волны: {self.ym.last_error[:40]}"
+                    else:
+                        msg = f"Моя волна ({len(tracks)} треков, ∞ поток)"
+                elif subtab == "likes":
+                    if not self.ym.is_authenticated:
+                        with self._lock:
+                            if tab_seq == self._subtab_seq:
+                                self.status_msg = "Для 'Мне нравится' нужен токен! Нажмите [A]"
+                        return
+                    tracks = self.ym.get_liked_tracks()
+                    msg = f"Мне нравится ({len(tracks)} треков)"
+                elif subtab == "playlists":
+                    if not self.ym.is_authenticated:
+                        with self._lock:
+                            if tab_seq == self._subtab_seq:
+                                self.status_msg = "Для плейлистов нужен токен! Нажмите [A]"
+                        return
+                    pls = self.ym.get_user_playlists_tracks()
+                    self.playlists_cache = pls
+                    if pls:
+                        self.playlist_idx = self.playlist_idx % len(pls)
+                        pl_name, tracks = pls[self.playlist_idx]
+                        msg = f"Плейлист: {pl_name} ({len(tracks)}) — [P] след."
+                    else:
+                        msg = "Плейлисты не найдены"
                 else:
-                    msg = "Плейлисты не найдены"
-            else:
-                return
+                    return
 
-            with self._lock:
-                self.ym_tracks = tracks
-                self.cursor = 0
-                self.scroll = 0
-                self.playing_index = -1
-                self._reset_shuffle_state()
-                self.status_msg = msg
-                seq = self._play_seq
+                with self._lock:
+                    if tab_seq != self._subtab_seq or self.ym_subtab != subtab:
+                        return
+                    self.ym_tracks = tracks
+                    self.cursor = 0
+                    self.scroll = 0
+                    self.playing_index = -1
+                    self._reset_shuffle_state()
+                    self.status_msg = msg
+                    seq = self._play_seq
 
-            if tracks:
-                self._prefetch_upcoming(seq, list(tracks), -1)
+                if tracks:
+                    self._prefetch_upcoming(seq, list(tracks), -1)
+                    if subtab == "wave":
+                        self._ensure_wave_buffer()
+            except Exception as exc:
+                with self._lock:
+                    if tab_seq == self._subtab_seq:
+                        self.status_msg = f"Ошибка загрузки: {str(exc)[:40]}"
+
+        if subtab != "artist":
+            self.current_artist_info = None
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _load_artist_avatar_async(self, info: ArtistInfo, tab_seq: int) -> None:
+        def _fetch():
+            if info.cover_url:
+                c_bytes = self.ym.fetch_url_bytes(info.cover_url, cache_key=f"artist:{info.artist_id}")
+                if c_bytes:
+                    img = load_cover_image(c_bytes, info.name)
+                    with self._lock:
+                        if tab_seq == self._subtab_seq and self.current_artist_info and self.current_artist_info.artist_id == info.artist_id:
+                            self.artist_avatar_img = img
+
+            mini_targets: list[tuple[str, Optional[str], str]] = []
+            for al_id, al_title, _, _, al_cov in info.albums[:4]:
+                mini_targets.append((f"al:{al_id}", al_cov, al_title))
+            for sim_id, sim_name, sim_cov, _ in info.similar_artists[:4]:
+                mini_targets.append((f"sim:{sim_id}", sim_cov, sim_name))
+
+            for m_key, m_url, m_seed in mini_targets:
+                with self._lock:
+                    if tab_seq != self._subtab_seq:
+                        return
+                    already = m_key in self._mini_covers
+                if already or not m_url:
+                    continue
+                m_bytes = self.ym.fetch_url_bytes(m_url, cache_key=m_key)
+                if m_bytes:
+                    m_img = load_cover_image(m_bytes, m_seed)
+                    with self._lock:
+                        if tab_seq == self._subtab_seq:
+                            self._mini_covers[m_key] = m_img
+
+        threading.Thread(target=_fetch, daemon=True).start()
+
+    def _is_artist_split_active(self) -> bool:
+        return (
+            not self.zen_mode
+            and self.mode == "ym"
+            and self.current_artist_info is not None
+            and self.ym_subtab in ("artist", "search")
+        )
+
+    def _active_albums(self) -> list[tuple[str, str, Optional[int], str, Optional[str]]]:
+        if self._is_artist_split_active() and self.current_artist_info and self.current_artist_info.albums:
+            return self.current_artist_info.albums
+        return self.popular_albums
+
+    def _open_album(self, album_id: str, album_title: str) -> None:
+        with self._lock:
+            self._nav_history.append((
+                self.mode,
+                self.ym_subtab,
+                list(self.ym_tracks),
+                self.cursor,
+                self.scroll,
+                self.playing_index,
+                self.status_msg,
+                self.current_artist_info,
+            ))
+            if len(self._nav_history) > 10:
+                self._nav_history.pop(0)
+
+            self._subtab_seq += 1
+            tab_seq = self._subtab_seq
+            self.mode = "ym"
+            self._focus_area = "tracks"
+            self.cursor = 0
+            self.scroll = 0
+            self.status_msg = f"Загрузка альбома: {album_title}..."
+
+        def _worker():
+            try:
+                title, tracks = self.ym.get_album_tracks(album_id)
+                with self._lock:
+                    if tab_seq != self._subtab_seq:
+                        return
+                    self.ym_tracks = tracks
+                    self.cursor = 0
+                    self.scroll = 0
+                    self.playing_index = -1
+                    self._reset_shuffle_state()
+                    self.status_msg = f"Альбом: {title} ({len(tracks)} треков) — [Esc] назад"
+                    seq = self._play_seq
+                if tracks:
+                    self._prefetch_upcoming(seq, list(tracks), -1)
+            except Exception as exc:
+                with self._lock:
+                    if tab_seq == self._subtab_seq:
+                        self.status_msg = f"Ошибка альбома: {str(exc)[:40]}"
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_artist_page(self) -> None:
+        with self._lock:
+            tracks = self._active_list()
+            target: Optional[TrackItem] = None
+            if tracks and 0 <= self.cursor < len(tracks):
+                target = tracks[self.cursor]
+            elif self.current_track:
+                target = self.current_track
+
+            if not target:
+                self.status_msg = "Нет трека для перехода к автору"
+                return
+
+            artists = self.ym.extract_track_artists(target)
+            chosen_id: Optional[str] = None
+            chosen_name: str = target.artist
+            if artists:
+                chosen_id, chosen_name = artists[0]
+                if (
+                    len(artists) > 1
+                    and self.mode == "ym"
+                    and self.ym_subtab == "artist"
+                    and self.current_artist_info is not None
+                ):
+                    cur_aid = self.current_artist_info.artist_id
+                    for idx_a, (aid, _) in enumerate(artists):
+                        if aid == cur_aid:
+                            chosen_id, chosen_name = artists[(idx_a + 1) % len(artists)]
+                            break
+
+            self._nav_history.append((
+                self.mode,
+                self.ym_subtab,
+                list(self.ym_tracks),
+                self.cursor,
+                self.scroll,
+                self.playing_index,
+                self.status_msg,
+                self.current_artist_info,
+            ))
+            if len(self._nav_history) > 10:
+                self._nav_history.pop(0)
+
+            self._subtab_seq += 1
+            tab_seq = self._subtab_seq
+            self.mode = "ym"
+            self.ym_subtab = "artist"
+            self.cursor = 0
+            self.scroll = 0
+            self.artist_avatar_img = make_fallback_cover(chosen_name)
+            self.status_msg = f"Загрузка автора: {chosen_name}..."
+
+        def _worker():
+            try:
+                aid = chosen_id
+                if not aid:
+                    aid = self.ym.find_artist_id_by_name(chosen_name)
+                info = self.ym.get_artist_page(aid) if aid else None
+                with self._lock:
+                    if tab_seq != self._subtab_seq or self.ym_subtab != "artist":
+                        return
+                    if not info:
+                        err = self.ym.last_error
+                        self.status_msg = f"Автор не найден: {err[:35]}" if err else "Страница автора недоступна"
+                        return
+                    self.current_artist_info = info
+                    self.artist_avatar_img = make_fallback_cover(info.name)
+                    self.ym_tracks = info.tracks
+                    self.cursor = 0
+                    self.scroll = 0
+                    self.playing_index = -1
+                    if self.current_track and self.current_track.track_id:
+                        for idx_t, item in enumerate(info.tracks):
+                            if item.track_id == self.current_track.track_id:
+                                self.playing_index = idx_t
+                                break
+                    self._reset_shuffle_state()
+                    self.status_msg = f"Автор: {info.name} ({len(info.tracks)} треков)"
+                    seq = self._play_seq
+
+                self._load_artist_avatar_async(info, tab_seq)
+                if info and info.tracks:
+                    self._prefetch_upcoming(seq, list(info.tracks), -1)
+            except Exception as exc:
+                with self._lock:
+                    if tab_seq == self._subtab_seq:
+                        self.status_msg = f"Ошибка автора: {str(exc)[:40]}"
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _navigate_back(self) -> None:
+        with self._lock:
+            if not self._nav_history:
+                return
+            (
+                prev_mode,
+                prev_subtab,
+                prev_tracks,
+                prev_cursor,
+                prev_scroll,
+                prev_playing,
+                prev_status,
+                prev_artist_info,
+            ) = self._nav_history.pop()
+            self._subtab_seq += 1
+            self.mode = prev_mode
+            self.ym_subtab = prev_subtab
+            self.ym_tracks = prev_tracks
+            self.cursor = min(prev_cursor, max(0, len(prev_tracks) - 1)) if prev_tracks else 0
+            self.scroll = prev_scroll
+            self.playing_index = prev_playing
+            self.current_artist_info = prev_artist_info
+            self._reset_shuffle_state()
+            self.status_msg = prev_status
 
     def _handle_key(self, key: str) -> None:
         if key == "CTRL_C":
@@ -655,17 +898,34 @@ class MusicTUI:
                 self.input_mode = None
                 self.input_buffer = ""
                 if mode == "search" and val:
-                    self.mode = "ym"
-                    self.ym_subtab = "search"
-                    self.status_msg = f"Ищу: {val}..."
+                    with self._lock:
+                        self._subtab_seq += 1
+                        tab_seq = self._subtab_seq
+                        self.mode = "ym"
+                        self.ym_subtab = "search"
+                        self.current_artist_info = None
+                        self.status_msg = f"Ищу: {val}..."
 
                     def _do_search():
-                        res = self.ym.search_tracks(val)
+                        res, top_artist_id = self.ym.search_with_artist(val)
                         with self._lock:
+                            if tab_seq != self._subtab_seq or self.ym_subtab != "search":
+                                return
                             self.ym_tracks = res
                             self.cursor = 0
                             self.scroll = 0
+                            self.playing_index = -1
+                            self._reset_shuffle_state()
                             self.status_msg = f"Найдено: {len(res)} по запросу '{val}'"
+                        if top_artist_id:
+                            info = self.ym.get_artist_page(top_artist_id)
+                            if info:
+                                with self._lock:
+                                    if tab_seq != self._subtab_seq or self.ym_subtab != "search":
+                                        return
+                                    self.current_artist_info = info
+                                    self.artist_avatar_img = make_fallback_cover(info.name)
+                                self._load_artist_avatar_async(info, tab_seq)
 
                     threading.Thread(target=_do_search, daemon=True).start()
                 elif mode == "token" and val:
@@ -716,22 +976,67 @@ class MusicTUI:
             self.spin_3d = not self.spin_3d
         elif key in (" ", "F8"):
             self.audio.toggle_pause()
-        elif key == "LEFT":
+        elif key in ("9", "("):
             self.audio.seek(-5.0)
-        elif key == "RIGHT":
+        elif key in ("0", ")"):
             self.audio.seek(5.0)
+        elif key == "LEFT":
+            albums = self._active_albums()
+            if self._focus_area == "albums" and albums:
+                self.album_cursor = (self.album_cursor - 1) % len(albums)
+            elif self.mode == "ym":
+                tab_order = ["chart", "wave", "likes", "playlists"]
+                cur_t = self.ym_subtab if self.ym_subtab in tab_order else "chart"
+                nxt_t = tab_order[(tab_order.index(cur_t) - 1) % len(tab_order)]
+                self._switch_ym_subtab(nxt_t)
+            else:
+                self.audio.seek(-5.0)
+        elif key == "RIGHT":
+            albums = self._active_albums()
+            if self._focus_area == "albums" and albums:
+                self.album_cursor = (self.album_cursor + 1) % len(albums)
+            elif self.mode == "ym":
+                tab_order = ["chart", "wave", "likes", "playlists"]
+                cur_t = self.ym_subtab if self.ym_subtab in tab_order else "chart"
+                nxt_t = tab_order[(tab_order.index(cur_t) + 1) % len(tab_order)]
+                self._switch_ym_subtab(nxt_t)
+            else:
+                self.audio.seek(5.0)
         elif key in ("+", "=", "]", "ъ"):
             self.audio.change_volume(0.05)
         elif key in ("-", "_", "[", "х"):
             self.audio.change_volume(-0.05)
         elif key == "UP" or lk in ("k", "л"):
-            if tracks:
+            if self._focus_area == "albums":
+                self._focus_area = "tracks"
+            elif tracks:
                 self.cursor = (self.cursor - 1) % len(tracks)
         elif key == "DOWN" or lk in ("j", "о"):
-            if tracks:
-                self.cursor = (self.cursor + 1) % len(tracks)
+            albums = self._active_albums()
+            if self._focus_area == "tracks":
+                if not tracks or self.cursor >= len(tracks) - 1:
+                    if self.mode == "ym" and albums and not self.zen_mode:
+                        self._focus_area = "albums"
+                        self.album_cursor = min(self.album_cursor, len(albums) - 1)
+                    elif tracks:
+                        self.cursor = 0
+                else:
+                    self.cursor += 1
+            elif tracks:
+                self._focus_area = "tracks"
+                self.cursor = 0
+        elif lk in ("b", "и"):
+            albums = self._active_albums()
+            if self.mode == "ym" and albums and not self.zen_mode:
+                self._focus_area = "albums" if self._focus_area == "tracks" else "tracks"
+                self.album_cursor = min(self.album_cursor, len(albums) - 1)
         elif key == "ENTER":
-            if tracks:
+            albums = self._active_albums()
+            if self._focus_area == "albums" and albums:
+                idx_a = min(self.album_cursor, len(albums) - 1)
+                al_id, al_title, _, _, _ = albums[idx_a]
+                self._open_album(al_id, al_title)
+            elif tracks:
                 self._play_track_at(self.cursor, tracks)
         elif lk in ("n", "т") or key == "F9":
             self._next_track()
@@ -782,6 +1087,10 @@ class MusicTUI:
         elif lk in ("y", "н"):
             self.mode = "ym"
             self._switch_ym_subtab("playlists")
+        elif lk in ("i", "ш"):
+            self._open_artist_page()
+        elif key in ("ESC", "BACKSPACE") and self.mode == "ym" and self._nav_history:
+            self._navigate_back()
         elif lk in ("f", "а"):
             if self.current_track and self.current_track.source == "ym":
                 res = self.ym.toggle_like(self.current_track)
@@ -849,12 +1158,19 @@ class MusicTUI:
         out.append(_pad_ansi(header, cols))
         out.append("\x1b[38;2;60;65;80m" + "─" * cols + "\x1b[0m")
 
-        body_h = rows - 5  # header (2) + footer (3)
+        albums = self._active_albums() if (not self.zen_mode and self.mode == "ym") else []
+        show_albums = bool(albums) and rows >= 16
+        body_h = rows - (8 if show_albums else 5)  # header (2) + optional albums strip (3) + footer (3)
 
         if self.zen_mode:
             out.extend(self._render_zen_body(cols, body_h))
+        elif self._is_artist_split_active():
+            out.extend(self._render_artist_split_body(cols, body_h))
         else:
             out.extend(self._render_normal_body(cols, body_h))
+
+        if show_albums:
+            out.extend(self._render_albums_strip(cols, albums))
 
         # Footer (progress bar + controls)
         out.append("\x1b[38;2;60;65;80m" + "─" * cols + "\x1b[0m")
@@ -891,9 +1207,10 @@ class MusicTUI:
             n_ch = len(self.input_buffer)
             hint = f" \x1b[1;38;2;255;204;0mВставь ссылку/токен:\x1b[0m {stars}{tail}_ ({n_ch}) \x1b[38;2;130;135;150m[Enter-войти Esc-отмена]\x1b[0m"
         else:
+            nav_hint = "[Esc] Назад " if (self.mode == "ym" and self._nav_history) else ""
             hint = (
-                f" \x1b[38;2;140;145;160m[↑↓] Выбор [Enter] Играть [F7/F8/F9] Пред/Пауза/След [S] Рандом "
-                f"[/] Поиск [A/T] Токен [F] ♥ [Q] Выход\x1b[0m | \x1b[38;2;180;220;255m{_trunc(self.status_msg, 30)}\x1b[0m"
+                f" \x1b[38;2;140;145;160m[↑↓←→] Навигация [Enter] Открыть/Играть [B] Альбомы [9/0] Перемотка "
+                f"[/] Поиск [I] Автор {nav_hint}[F] ♥ [Q] Выход\x1b[0m | \x1b[38;2;180;220;255m{_trunc(self.status_msg, 28)}\x1b[0m"
             )
         out.append(_pad_ansi(hint, cols))
 
@@ -901,10 +1218,96 @@ class MusicTUI:
         positioned = [f"\x1b[{r + 1};1H{_pad_ansi(line, cols)}\x1b[0m" for r, line in enumerate(out[:rows])]
         return "".join(positioned)
 
-    def _render_normal_body(self, cols: int, body_h: int) -> list[str]:
-        left_w = min(48, max(30, cols // 3))
-        right_w = cols - left_w - 3
+    def _render_albums_strip(self, cols: int, albums: list[tuple[str, str, Optional[int], str, Optional[str]]]) -> list[str]:
+        focused = self._focus_area == "albums"
+        if self._is_artist_split_active() and self.current_artist_info and self.current_artist_info.albums:
+            title_lbl = f"Альбомы {self.current_artist_info.name}"
+        else:
+            title_lbl = "Популярные альбомы и релизы"
+        focus_badge = "\x1b[1;38;2;255;204;0m● ФОКУС\x1b[0m" if focused else "\x1b[38;2;120;130;145m[B] или [↓] вниз\x1b[0m"
+        head = f" \x1b[1;38;2;120;210;255m{title_lbl}\x1b[0m  {focus_badge}  \x1b[38;2;130;140;155m[←→] Выбор [Enter] Открыть\x1b[0m"
 
+        cur = min(self.album_cursor, max(0, len(albums) - 1))
+        # Build carousel centered/scrolled around `cur`
+        items_str: list[str] = []
+        start_i = max(0, cur - 1)
+        used_w = 1
+        for i in range(start_i, len(albums)):
+            _, al_title, al_year, _, _ = albums[i]
+            yr = f" ({al_year})" if al_year else ""
+            chip_txt = _trunc(f"{al_title}{yr}", 24)
+            chip_vis_w = len(chip_txt) + 5
+            if used_w + chip_vis_w > cols - 2 and items_str:
+                break
+            if i == cur and focused:
+                items_str.append(f"\x1b[48;2;255;204;0;38;2;20;22;28m ▸ {chip_txt} \x1b[0m")
+            elif i == cur:
+                items_str.append(f"\x1b[48;2;45;55;75;38;2;255;255;255m {chip_txt} \x1b[0m")
+            else:
+                items_str.append(f"\x1b[48;2;30;34;44;38;2;185;195;210m {chip_txt} \x1b[0m")
+            used_w += chip_vis_w
+
+        strip_line = " " + " ".join(items_str)
+        return [
+            "\x1b[38;2;60;65;80m" + "─" * cols + "\x1b[0m",
+            _pad_ansi(head, cols),
+            _pad_ansi(strip_line, cols),
+        ]
+
+    def _render_ym_subtabs_line(self, pane_w: int) -> list[str]:
+        sub_items = [
+            ("chart", "[C] Чарт"),
+            ("wave", "[M] Моя волна"),
+            ("likes", "[L] Мне нравится"),
+            ("playlists", "[Y] Плейлисты"),
+            ("search", "[/] Поиск"),
+            ("artist", "[I] Автор"),
+        ]
+        sub_str = " ".join(
+            f"\x1b[1;38;2;255;204;0m{lbl}\x1b[0m" if self.ym_subtab == k else f"\x1b[38;2;130;140;155m{lbl}\x1b[0m"
+            for k, lbl in sub_items
+        )
+        return [
+            _pad_ansi(" " + sub_str, pane_w),
+            "\x1b[38;2;55;60;75m" + "─" * pane_w + "\x1b[0m",
+        ]
+
+    def _render_track_list_rows(self, pane_w: int, list_h: int) -> list[str]:
+        rows_out: list[str] = []
+        tracks = self._active_list()
+        if tracks:
+            if self.cursor < self.scroll:
+                self.scroll = self.cursor
+            elif self.cursor >= self.scroll + list_h:
+                self.scroll = self.cursor - list_h + 1
+
+            for row_i in range(list_h):
+                idx = self.scroll + row_i
+                if idx >= len(tracks):
+                    rows_out.append(" " * pane_w)
+                    continue
+                tr = tracks[idx]
+                is_cur = idx == self.cursor
+                is_play = idx == self.playing_index and tr == self.current_track
+                prefix = "▶ " if is_play else f"{idx + 1:2d}."
+                dur_s = _fmt_time(tr.duration_sec) if tr.duration_sec > 0 else " LIVE"
+                heart = "♥ " if tr.liked else "  "
+                name_w = max(10, pane_w - 16)
+                label = _trunc(f"{tr.artist} — {tr.title}", name_w)
+                if is_cur:
+                    line = f"\x1b[48;2;45;55;75;38;2;255;255;255m {prefix} {heart}{label:<{name_w}} {dur_s:>5} \x1b[0m"
+                elif is_play:
+                    line = f"\x1b[38;2;110;255;170m {prefix} {heart}{label:<{name_w}} {dur_s:>5} \x1b[0m"
+                else:
+                    line = f"\x1b[38;2;200;205;215m {prefix} \x1b[38;2;255;90;120m{heart}\x1b[38;2;200;205;215m{label:<{name_w}} \x1b[38;2;120;130;145m{dur_s:>5}\x1b[0m"
+                rows_out.append(_pad_ansi(line, pane_w))
+        else:
+            rows_out.append(_pad_ansi(" \x1b[38;2;140;145;160mСписок пуст. Нажмите [/] для поиска или [2] для Яндекс Музыки.\x1b[0m", pane_w))
+            while len(rows_out) < list_h:
+                rows_out.append(" " * pane_w)
+        return rows_out
+
+    def _render_now_playing_pane(self, left_w: int, body_h: int) -> list[str]:
         cover_h = max(8, min(20, body_h - 8))
         cover_w = min(left_w - 2, cover_h * 2)
         cover_lines = render_cover(
@@ -917,7 +1320,6 @@ class MusicTUI:
             circular=True,
         )
 
-        # Track info under cover
         if self.current_track:
             heart = "\x1b[38;2;255;80;110m♥\x1b[0m " if self.current_track.liked else ""
             t_title = f" {heart}\x1b[1;38;2;255;255;255m{_trunc(self.current_track.title, left_w - 4)}\x1b[0m"
@@ -943,59 +1345,189 @@ class MusicTUI:
             left_pane.append(_pad_ansi(" " + el, left_w))
         while len(left_pane) < body_h:
             left_pane.append(" " * left_w)
+        return left_pane
+
+    def _render_mini_cover_cards(
+        self,
+        cards: list[tuple[str, str, str, str]],
+        right_w: int,
+        circular: bool = False,
+    ) -> list[str]:
+        """Render 2-3 mini cover thumbnails side-by-side with 2-line captions beneath each."""
+        if not cards:
+            return []
+        cols_cnt = 3 if right_w >= 34 else 2
+        row_cards = cards[:cols_cnt]
+        n = len(row_cards)
+        slot_w = max(9, (right_w - 2) // n)
+        cov_h = 3
+        cov_w = min(slot_w - 2, 6)
+
+        cov_blocks: list[list[str]] = []
+        for m_key, m_seed, _, _ in row_cards:
+            img = self._mini_covers.get(m_key)
+            if img is None:
+                img = make_fallback_cover(m_seed)
+            cov_blocks.append(
+                render_cover(
+                    img,
+                    width=cov_w,
+                    height=cov_h,
+                    mode=self.cover_mode,
+                    spin_3d=False,
+                    angle=0.0,
+                    circular=circular,
+                )
+            )
+
+        out_lines: list[str] = []
+        for r in range(cov_h):
+            parts = []
+            for blk in cov_blocks:
+                cell = blk[r] if r < len(blk) else (" " * cov_w)
+                parts.append(_pad_ansi(cell, slot_w))
+            out_lines.append(_pad_ansi(" " + "".join(parts), right_w))
+
+        cap1_parts = []
+        cap2_parts = []
+        for _, _, l1, l2 in row_cards:
+            t1 = _trunc(l1, max(5, slot_w - 1))
+            t2 = _trunc(l2, max(5, slot_w - 1))
+            cap1_parts.append(_pad_ansi(f"\x1b[38;2;225;230;240m{t1}\x1b[0m", slot_w))
+            cap2_parts.append(_pad_ansi(f"\x1b[38;2;130;140;160m{t2}\x1b[0m", slot_w))
+        out_lines.append(_pad_ansi(" " + "".join(cap1_parts), right_w))
+        out_lines.append(_pad_ansi(" " + "".join(cap2_parts), right_w))
+        return out_lines
+
+    def _render_artist_split_body(self, cols: int, body_h: int) -> list[str]:
+        left_w = min(38, max(24, cols // 4))
+        right_w = min(38, max(24, cols // 4))
+        mid_w = max(24, cols - left_w - right_w - 6)
+
+        # Left pane: always-visible now playing cover + track + equalizer
+        left_pane = self._render_now_playing_pane(left_w, body_h)
+
+        # Middle pane: subtabs + track list
+        mid_pane: list[str] = self._render_ym_subtabs_line(mid_w)
+        mid_pane.extend(self._render_track_list_rows(mid_w, max(1, body_h - len(mid_pane))))
+
+        # Right pane: artist avatar + name + stats + releases + similar artists
+        art = self.current_artist_info
+        right_pane: list[str] = []
+        cov_h = max(6, min(14, body_h - 10))
+        cov_w = min(right_w - 4, cov_h * 2)
+        cov_lines = render_cover(
+            self.artist_avatar_img,
+            width=cov_w,
+            height=cov_h,
+            mode=self.cover_mode,
+            spin_3d=False,
+            angle=0.0,
+            circular=True,
+        )
+        pad_x = " " * max(0, (right_w - cov_w) // 2)
+        for cl in cov_lines:
+            right_pane.append(_pad_ansi(pad_x + cl, right_w))
+
+        if art:
+            right_pane.append(_pad_ansi(f" \x1b[1;38;2;255;204;0m{_trunc(art.name, max(8, right_w - 2))}\x1b[0m", right_w))
+            listeners_str = ""
+            if art.monthly_listeners:
+                if art.monthly_listeners >= 1_000_000:
+                    listeners_str = f"{art.monthly_listeners / 1_000_000:.1f}M слуш./мес"
+                elif art.monthly_listeners >= 1_000:
+                    listeners_str = f"{art.monthly_listeners // 1_000}K слуш./мес"
+                else:
+                    listeners_str = f"{art.monthly_listeners} слуш./мес"
+
+            counts_parts: list[str] = []
+            if art.tracks_count:
+                counts_parts.append(f"{art.tracks_count} треков")
+            if art.albums_count:
+                counts_parts.append(f"{art.albums_count} релизов")
+            counts_str = " · ".join(counts_parts)
+
+            combined_meta = " · ".join(p for p in (listeners_str, counts_str) if p)
+            if combined_meta:
+                if len(combined_meta) + 2 <= right_w:
+                    right_pane.append(_pad_ansi(f" \x1b[38;2;170;180;200m{combined_meta}\x1b[0m", right_w))
+                else:
+                    if listeners_str:
+                        right_pane.append(_pad_ansi(f" \x1b[38;2;170;180;200m{listeners_str}\x1b[0m", right_w))
+                    if counts_str:
+                        right_pane.append(_pad_ansi(f" \x1b[38;2;150;160;180m{_trunc(counts_str, max(8, right_w - 2))}\x1b[0m", right_w))
+
+            if art.genres:
+                g_str = ", ".join(art.genres[:3])
+                right_pane.append(_pad_ansi(f" \x1b[38;2;130;140;160m{_trunc('Жанры: ' + g_str, max(8, right_w - 2))}\x1b[0m", right_w))
+
+            reserve_sim = 7 if art.similar_artists else 0
+            if art.albums and len(right_pane) + 7 + reserve_sim <= body_h:
+                right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+                right_pane.append(_pad_ansi(" \x1b[1;38;2;120;210;255mРелизы:\x1b[0m", right_w))
+                al_cards = []
+                for al_id, al_title, al_year, al_type, _ in art.albums[:3]:
+                    sub = f"{al_year}" if al_year else al_type
+                    al_cards.append((f"al:{al_id}", al_title, al_title, sub))
+                right_pane.extend(self._render_mini_cover_cards(al_cards, right_w, circular=False))
+            elif art.albums and len(right_pane) + 3 < body_h:
+                right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+                right_pane.append(_pad_ansi(" \x1b[1;38;2;120;210;255mРелизы:\x1b[0m", right_w))
+                for _, al_title, al_year, _, _ in art.albums[:4]:
+                    if len(right_pane) >= body_h - reserve_sim:
+                        break
+                    yr = f" ({al_year})" if al_year else ""
+                    right_pane.append(_pad_ansi(f" \x1b[38;2;200;205;215m• {_trunc(al_title + yr, max(8, right_w - 4))}\x1b[0m", right_w))
+
+            if art.similar_artists and len(right_pane) + 7 <= body_h:
+                right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+                right_pane.append(_pad_ansi(" \x1b[1;38;2;120;210;255mПохожие артисты:\x1b[0m", right_w))
+                sim_cards = [
+                    (f"sim:{sid}", sname, sname, ssub or "артист")
+                    for sid, sname, _, ssub in art.similar_artists[:3]
+                ]
+                right_pane.extend(self._render_mini_cover_cards(sim_cards, right_w, circular=True))
+            elif art.similar_artists and len(right_pane) + 2 < body_h:
+                right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+                right_pane.append(_pad_ansi(" \x1b[1;38;2;120;210;255mПохожие артисты:\x1b[0m", right_w))
+                for _, sim_name, _, ssub in art.similar_artists[:4]:
+                    if len(right_pane) >= body_h:
+                        break
+                    extra = f" · {ssub}" if ssub else ""
+                    right_pane.append(_pad_ansi(f" \x1b[38;2;175;185;200m• {_trunc(sim_name + extra, max(8, right_w - 4))}\x1b[0m", right_w))
+
+        rem = body_h - len(right_pane)
+        if rem >= 4:
+            right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+            eq_h = min(5, body_h - len(right_pane))
+            if eq_h >= 2:
+                for el in self._render_eq_bars(right_w - 2, eq_h):
+                    right_pane.append(_pad_ansi(" " + el, right_w))
+
+        while len(right_pane) < body_h:
+            right_pane.append(" " * right_w)
+
+        combined: list[str] = []
+        sep = "\x1b[38;2;60;65;80m│\x1b[0m"
+        for i in range(body_h):
+            combined.append(f"{left_pane[i]} {sep} {mid_pane[i]} {sep} {right_pane[i]}")
+        return combined
+
+    def _render_normal_body(self, cols: int, body_h: int) -> list[str]:
+        left_w = min(48, max(30, cols // 3))
+        right_w = cols - left_w - 3
+        left_pane = self._render_now_playing_pane(left_w, body_h)
 
         # Right pane: subtabs + track list
         right_pane: list[str] = []
         if self.mode == "ym":
-            sub_items = [
-                ("chart", "[C] Чарт"),
-                ("wave", "[M] Моя волна"),
-                ("likes", "[L] Мне нравится"),
-                ("playlists", "[Y] Плейлисты"),
-                ("search", "[/] Поиск"),
-            ]
-            sub_str = " ".join(
-                f"\x1b[1;38;2;255;204;0m{lbl}\x1b[0m" if self.ym_subtab == k else f"\x1b[38;2;130;140;155m{lbl}\x1b[0m"
-                for k, lbl in sub_items
-            )
-            right_pane.append(_pad_ansi(" " + sub_str, right_w))
-            right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
+            right_pane.extend(self._render_ym_subtabs_line(right_w))
         else:
             right_pane.append(_pad_ansi(f" \x1b[1;38;2;120;210;255mПапка:\x1b[0m {_trunc(self.start_dir, right_w - 10)}", right_w))
             right_pane.append("\x1b[38;2;55;60;75m" + "─" * right_w + "\x1b[0m")
 
         list_h = body_h - len(right_pane)
-        tracks = self._active_list()
-        if tracks:
-            if self.cursor < self.scroll:
-                self.scroll = self.cursor
-            elif self.cursor >= self.scroll + list_h:
-                self.scroll = self.cursor - list_h + 1
-
-            for row_i in range(list_h):
-                idx = self.scroll + row_i
-                if idx >= len(tracks):
-                    right_pane.append(" " * right_w)
-                    continue
-                tr = tracks[idx]
-                is_cur = idx == self.cursor
-                is_play = idx == self.playing_index and tr == self.current_track
-                prefix = "▶ " if is_play else f"{idx + 1:2d}."
-                dur_s = _fmt_time(tr.duration_sec) if tr.duration_sec > 0 else " LIVE"
-                heart = "♥ " if tr.liked else "  "
-                name_w = max(10, right_w - 16)
-                label = _trunc(f"{tr.artist} — {tr.title}", name_w)
-                if is_cur:
-                    line = f"\x1b[48;2;45;55;75;38;2;255;255;255m {prefix} {heart}{label:<{name_w}} {dur_s:>5} \x1b[0m"
-                elif is_play:
-                    line = f"\x1b[38;2;110;255;170m {prefix} {heart}{label:<{name_w}} {dur_s:>5} \x1b[0m"
-                else:
-                    line = f"\x1b[38;2;200;205;215m {prefix} \x1b[38;2;255;90;120m{heart}\x1b[38;2;200;205;215m{label:<{name_w}} \x1b[38;2;120;130;145m{dur_s:>5}\x1b[0m"
-                right_pane.append(_pad_ansi(line, right_w))
-        else:
-            right_pane.append(_pad_ansi(" \x1b[38;2;140;145;160mСписок пуст. Нажмите [/] для поиска или [2] для Яндекс Музыки.\x1b[0m", right_w))
-            while len(right_pane) < body_h:
-                right_pane.append(" " * right_w)
+        right_pane.extend(self._render_track_list_rows(right_w, list_h))
 
         combined: list[str] = []
         for i in range(body_h):
